@@ -341,7 +341,28 @@ def main():
     _wait_for(lambda: not _window_is_viewable(panel_window),
               "second middle click did not close the quick panel")
 
-    # A plain left click outside the override-redirect panel must close it,
+    # Test the panel's own Escape path, independently of gesture cancellation
+    # and the editor dialog. The key must not reach the previously focused app.
+    for _escape_cycle in range(3):
+        _activate_window(connection, window, root)
+        _move(connection, x, y)
+        time.sleep(0.15)
+        before_panel = _mapped_root_windows(root)
+        _click(connection, 2)
+        _wait_for(panel_opened, "middle click did not reopen the panel for Escape")
+        escape_panel = panel_holder["window"]
+        time.sleep(0.15)
+        _clear(log_path)
+        escape_key = connection.keysym_to_keycode(0xFF1B)
+        xtest.fake_input(connection, X.KeyPress, escape_key)
+        xtest.fake_input(connection, X.KeyRelease, escape_key)
+        connection.sync()
+        _wait_for(lambda: not _window_is_viewable(escape_panel),
+                  "Escape did not close the quick panel")
+        if any(item.get("key") == "Escape" for item in _read_events(log_path)):
+            raise AssertionError("panel Escape leaked to the previously focused app")
+
+    # A plain left click outside the panel must close it,
     # even when Xfwm does not emit focus-out, and the original click must still
     # reach the harness window underneath.
     _activate_window(connection, window, root)
@@ -504,9 +525,7 @@ def main():
     _xdnd_drop_file(connection, root, drop_panel["window"],
                     tile_x, tile_y, dropped_path)
     time.sleep(0.5)
-    # The X11 GTK panel closes on focus loss or a second middle click; plain
-    # outside clicks are not reliable for an override-redirect popup, so use
-    # the deterministic middle-click toggle.
+    # Exercise the middle-click toggle after the drag-and-drop operation.
     _move(connection, x, y)
     _click(connection, 2)
     _wait_for(lambda: not _window_is_viewable(drop_panel["window"]),
@@ -865,6 +884,7 @@ def main():
         "validGestureNoClickLeak": True,
         "invalidGestureNoClickLeak": True,
         "escapeCancellationNoClickLeak": True,
+        "panelEscapeClosedWithoutKeyLeak": True,
         "stressEvents": 1000,
         "queueRecoveredAfterStress": True,
         "shortcutAction": True,

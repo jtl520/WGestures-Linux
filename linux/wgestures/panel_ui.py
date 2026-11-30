@@ -716,6 +716,9 @@ class QuickPanel(Gtk.Window):
         self.set_border_width(12)
         self.set_name("crossgestures-quick-panel")
         self._expanded = False
+        self._focus_display = None
+        self._return_focus = None
+        self.connect("destroy", self._dispose_focus_display)
         self._theme_signature = None
         self._css = Gtk.CssProvider()
         screen = self.get_screen()
@@ -779,6 +782,58 @@ class QuickPanel(Gtk.Window):
         top = max(area.y, min(int(y - height / 2), area.y + area.height - height))
         self.move(left, top)
         self.present()
+        self._focus_keyboard()
+
+    def _focus_keyboard(self):
+        # GTK cannot focus an override-redirect popup through present(). Give
+        # only this X11 window focus, without grabbing the keyboard globally.
+        window = self.get_window()
+        if not hasattr(window, "get_xid"):
+            return
+        from Xlib import X, display, error
+        try:
+            if self._focus_display is None:
+                self._focus_display = display.Display()
+            window.get_display().sync()  # Map the GDK window before focusing it.
+            current = self._focus_display.get_input_focus().focus
+            if (self._return_focus is None and
+                    getattr(current, "id", current) != window.get_xid()):
+                self._return_focus = current
+            target = self._focus_display.create_resource_object("window", window.get_xid())
+            target.set_input_focus(X.RevertToParent, X.CurrentTime)
+            self._focus_display.sync()
+        except (error.XError, error.DisplayConnectionError):
+            pass
+
+    def _restore_keyboard_focus(self):
+        if self._focus_display is None or self._return_focus is None:
+            return
+        from Xlib import X, error
+        previous, self._return_focus = self._return_focus, None
+        try:
+            current = self._focus_display.get_input_focus().focus
+            if (getattr(current, "id", current) == self.get_window().get_xid() and
+                    hasattr(previous, "get_attributes") and
+                    previous.get_attributes().map_state == X.IsViewable):
+                previous.set_input_focus(X.RevertToParent, X.CurrentTime)
+                self._focus_display.sync()
+        except error.XError:
+            pass
+
+    def _dispose_focus_display(self, _widget):
+        if self._focus_display is not None:
+            self._focus_display.close()
+            self._focus_display = None
+
+    def _has_keyboard_focus(self):
+        if self._focus_display is not None and self.get_window() is not None:
+            from Xlib import error
+            try:
+                current = self._focus_display.get_input_focus().focus
+                return getattr(current, "id", current) == self.get_window().get_xid()
+            except error.XError:
+                return False
+        return self.is_active()
 
     @staticmethod
     def _clear_background(_widget, context):
@@ -913,7 +968,7 @@ class QuickPanel(Gtk.Window):
             return GLib.SOURCE_REMOVE
         if (not self.editing and self._shown_at and
                 time.monotonic() - self._shown_at > 3.0 and
-                self._activated_once and not self.is_active()):
+                self._activated_once and not self._has_keyboard_focus()):
             # 失焦看门狗：截图工具等全屏覆盖层可能吞掉 focus-out 事件，
             # 非编辑状态失焦超过宽限期仍未收回时强制关闭。
             self._watchdog_source = None
@@ -1095,6 +1150,7 @@ class QuickPanel(Gtk.Window):
         self.set_keep_above(True)
         if self.get_visible():
             self.present()
+            self._focus_keyboard()
 
     def _edit(self, index, initial_type=None):
         self._editing = True
@@ -1159,13 +1215,21 @@ class QuickPanel(Gtk.Window):
     def _focus_out(self, _widget, _event):
         if self.editing:
             return False
-        GLib.idle_add(self.close_panel)
+        GLib.idle_add(self._close_if_unfocused)
         return False
+
+    def _close_if_unfocused(self):
+        # Gesture cancellation temporarily grabs the keyboard. Its FocusOut
+        # notification does not change X input focus and must not hide the panel.
+        if not self.editing and not self._has_keyboard_focus():
+            self.close_panel()
+        return GLib.SOURCE_REMOVE
 
     def close_panel(self):
         if self._closing or not self.get_visible():
             return GLib.SOURCE_REMOVE
         self._closing = True
+        self._restore_keyboard_focus()
         self.hide()
         if self.on_closed:
             self.on_closed()

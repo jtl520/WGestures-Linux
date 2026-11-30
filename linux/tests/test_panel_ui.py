@@ -442,7 +442,7 @@ class PanelLaunchTests(unittest.TestCase):
             # 无窗口管理器的 Xvfb 里 focus-in 未必到达；无论哪种情况，
             # 未激活过的面板都不得被看门狗自动关闭。
             deadline = time.monotonic() + 3.6
-            with mock.patch.object(type(panel), "is_active",
+            with mock.patch.object(type(panel), "_has_keyboard_focus",
                                    return_value=False):
                 while time.monotonic() < deadline:
                     panel._watchdog_tick()
@@ -454,6 +454,58 @@ class PanelLaunchTests(unittest.TestCase):
                 self.assertFalse(panel.get_visible())
         finally:
             panel.destroy()
+
+    def test_escape_reopen_restores_focus_and_keyboard_grab_keeps_panel(self):
+        from gi.repository import Gdk, Gtk
+        from Xlib import X, XK, display
+        from Xlib.ext import xtest
+
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no X display")
+        fixture = Gtk.Window()
+        fixture.show_all()
+        panel = QuickPanel()
+        panel.store = PanelStore(os.path.join(self.directory, "escape-panel.json"))
+        connection = display.Display()
+
+        def settle():
+            deadline = time.monotonic() + 0.08
+            while time.monotonic() < deadline:
+                while Gtk.events_pending():
+                    Gtk.main_iteration()
+                time.sleep(0.005)
+
+        try:
+            Gdk.Display.get_default().sync()
+            settle()  # Finish the fixture's initial map/focus notifications.
+            previous = connection.create_resource_object("window", fixture.get_window().get_xid())
+            previous.set_input_focus(X.RevertToParent, X.CurrentTime)
+            connection.sync()
+            for _cycle in range(3):
+                panel.show_at(300, 300)
+                settle()
+                self.assertEqual(connection.get_input_focus().focus.id,
+                                 panel.get_window().get_xid())
+                result = connection.screen().root.grab_keyboard(
+                    False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)
+                self.assertEqual(result, X.GrabSuccess)
+                settle()
+                self.assertTrue(panel.get_visible())
+                connection.ungrab_keyboard(X.CurrentTime)
+                connection.sync()
+                settle()
+                key = connection.keysym_to_keycode(XK.string_to_keysym("Escape"))
+                xtest.fake_input(connection, X.KeyPress, key)
+                xtest.fake_input(connection, X.KeyRelease, key)
+                connection.sync()
+                settle()
+                self.assertFalse(panel.get_visible())
+                self.assertEqual(connection.get_input_focus().focus.id, previous.id)
+        finally:
+            connection.ungrab_keyboard(X.CurrentTime)
+            connection.close()
+            panel.destroy()
+            fixture.destroy()
 
     def test_icon_lookup_is_cached_per_target(self):
         folder = os.path.join(self.directory, "icon-cache")

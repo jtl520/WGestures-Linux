@@ -12,6 +12,7 @@ namespace WGestures.App
 
         public const string PathTrackerTriggerButton = "PathTrackerTriggerButton";
         public const string MiddlePanelEnabled = "MiddlePanelEnabled";
+        public const string PanelSkin = "PanelSkin";
         public const string PathTrackerInitialValidMove = "PathTrackerInitialValidMove";
         public const string PathTrackerStayTimeout = "PathTrackerStayTimeout";
         public const string PathTrackerStayTimeoutMillis = "PathTrackerStayTimeoutMillis";

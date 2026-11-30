@@ -1,3 +1,12 @@
+wgestures (2.2.3) noble; urgency=medium
+
+  * Bundle six quick-panel skins using a shared cross-platform palette catalogue.
+  * Add a skin picker to the shared settings UI; preserve follow-system defaults.
+  * Restyle open panels immediately without changing focus, shortcuts or expansion.
+  * Verify live skin changes, validation, persistence and native panel rendering.
+
+ -- CrossGestures Contributors <Ying@YingDev.com>  Mon, 30 Nov 2026 17:25:00 +0800
+
 wgestures (2.2.2) noble; urgency=medium
 
   * Restyle the native Linux and Windows panels as compact floating launchers.

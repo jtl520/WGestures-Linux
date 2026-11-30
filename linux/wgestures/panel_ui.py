@@ -15,6 +15,8 @@ gi.require_version("Gio", "2.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk
 
+from .panel_skins import resolve_skin
+
 from .panel import (PANEL_ITEM_TYPES, PANEL_SLOT_COUNT, PanelStore,
                     default_panel_label, favicon_cache_path, favicon_url,
                     find_running_process_pid, is_valid_favicon, normalize_panel,
@@ -706,7 +708,7 @@ def launch_panel_item(item, application_records=None, uri_launcher=None):
 
 
 class QuickPanel(Gtk.Window):
-    def __init__(self, on_closed=None):
+    def __init__(self, on_closed=None, get_skin=None):
         Gtk.Window.__init__(self, type=Gtk.WindowType.POPUP)
         self.set_decorated(False)
         self.set_keep_above(True)
@@ -720,6 +722,7 @@ class QuickPanel(Gtk.Window):
         self._return_focus = None
         self.connect("destroy", self._dispose_focus_display)
         self._theme_signature = None
+        self._get_skin = get_skin or (lambda: "system")
         self._css = Gtk.CssProvider()
         screen = self.get_screen()
         visual = screen.get_rgba_visual()
@@ -843,46 +846,60 @@ class QuickPanel(Gtk.Window):
         context.set_operator(cairo.OPERATOR_OVER)
         return False
 
+    def refresh_appearance(self):
+        # Restyle in place: do not hide, rebuild tiles, or take keyboard focus.
+        self._apply_style()
+        self.queue_draw()
+
     def _apply_style(self):
         settings = Gtk.Settings.get_default()
         dark = (settings.get_property("gtk-application-prefer-dark-theme") or
                 "dark" in (settings.get_property("gtk-theme-name") or "").lower())
-        signature = (bool(dark), self._tile_width)
+        identity = self._get_skin()
+        signature = (identity, bool(dark), self._tile_width)
         if signature == self._theme_signature:
             return
-        self._theme_signature = signature
-        bg, text, muted, line, hover = (
-            ("#252a35", "#f1f3f8", "#aab3c4", "#3b4352", "#36435e") if dark else
-            ("#ffffff", "#263040", "#768195", "#e6eaf2", "#edf2ff"))
+        skin = resolve_skin(identity, bool(dark))
         font = max(11, round(13 * self._tile_width / 84))
         css = """
         #crossgestures-quick-panel { background: transparent; }
         #crossgestures-quick-panel .panel-card {
-          background: BG; color: TEXT; border: 1px solid LINE;
-          border-radius: 24px; padding: 12px;
-          box-shadow: 0 3px 9px rgba(0,0,0,0.14); font-size: FONTpx;
+          background: @background@; color: @text@; border: 1px solid @line@;
+          border-radius: @radius@px; padding: 12px;
+          box-shadow: 0 3px 9px rgba(0,0,0,0.14); font-size: @font@px;
         }
         #crossgestures-quick-panel button {
-          background: transparent; background-image: none; color: TEXT;
-          border: 1px solid transparent; border-radius: 14px;
+          background: transparent; background-image: none; color: @text@;
+          border: 1px solid transparent; border-radius: @tileRadius@px;
           box-shadow: none; text-shadow: none; padding: 5px;
           min-width: 0; min-height: 0; transition: background 120ms ease;
         }
-        #crossgestures-quick-panel button:hover { background: HOVER; }
-        #crossgestures-quick-panel button:focus { border-color: #7394ec; }
-        #crossgestures-quick-panel button:active { background: HOVER; }
-        #crossgestures-quick-panel .panel-empty { color: MUTED; }
-        #crossgestures-quick-panel .panel-header { color: MUTED; padding: 0 3px 6px; }
+        #crossgestures-quick-panel .panel-tile { background: @tile@; border-color: @tileLine@; }
+        #crossgestures-quick-panel .panel-empty {
+          color: @muted@; background: @empty@; border-color: @emptyLine@; border-style: @emptyStyle@;
+        }
+        #crossgestures-quick-panel button:hover,
+        #crossgestures-quick-panel button:active { background: @hover@; border-color: @hoverLine@; }
+        #crossgestures-quick-panel .panel-tile:hover { box-shadow: @underline@; }
+        #crossgestures-quick-panel button:focus { border-color: @accent@; }
+        #crossgestures-quick-panel .panel-header {
+          color: @headerText@; background: @header@; border-radius: 9px; padding: 0 3px 6px;
+        }
         #crossgestures-quick-panel .panel-footer {
-          color: MUTED; font-size: 11px; border-top: 1px solid LINE;
+          color: @muted@; font-size: 11px; border-top: 1px solid @line@;
           padding: 9px 3px 0; margin-top: 8px;
         }
-        #crossgestures-quick-panel .panel-expand { padding: 5px 8px; color: MUTED; }
+        #crossgestures-quick-panel .panel-expand { padding: 5px 8px; color: @headerText@; }
         """
-        for key, value in (("BG", bg), ("TEXT", text), ("MUTED", muted),
-                           ("LINE", line), ("HOVER", hover), ("FONT", str(font))):
-            css = css.replace(key, value)
+        values = dict(skin, font=font,
+                      emptyLine=skin["line"] if "id" in skin else skin["background"],
+                      emptyStyle="dashed" if skin.get("emptyDashed") else "solid",
+                      underline=("inset 0 -2px " + skin["accent"]
+                                 if skin.get("underline") else "none"))
+        for key, value in values.items():
+            css = css.replace("@" + key + "@", str(value))
         self._css.load_from_data(css.encode("utf-8"))
+        self._theme_signature = signature
 
     def _toggle_expanded(self, _button):
         self._expanded = not self._expanded
@@ -996,6 +1013,7 @@ class QuickPanel(Gtk.Window):
 
     def _tile(self, index, item):
         button = Gtk.Button()
+        button.get_style_context().add_class("panel-tile")
         button.set_size_request(self._tile_width, self._tile_height)
         box = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,

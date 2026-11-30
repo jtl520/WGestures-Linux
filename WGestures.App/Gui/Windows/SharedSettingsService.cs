@@ -9,6 +9,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using WGestures.App.Gui.Model;
 using WGestures.App.Migrate;
+using WGestures.App.QuickPanel;
 using WGestures.Common.OsSpecific.Windows;
 using WGestures.Core;
 using WGestures.Core.Commands;
@@ -64,6 +65,8 @@ namespace WGestures.App.Gui.Windows
                 ["minimize-to-tray"] = c.Config.Get("MinimizeToTray", true),
                 ["trigger-buttons"] = new JArray(Buttons.Where(b => (c.PathTrackerTriggerButton & b.Value) != 0).Select(b => b.Key)),
                 ["middle-panel-enabled"] = c.MiddlePanelEnabled,
+                ["panel-skin"] = PanelSkins.IsValid(c.Config.Get(ConfigKeys.PanelSkin, "system"))
+                    ? c.Config.Get(ConfigKeys.PanelSkin, "system") : "system",
                 ["direction-mode"] = c.GestureParserEnable8DirGesture ? 8 : 4,
                 ["start-threshold"] = c.PathTrackerInitialValidMove,
                 ["path-color"] = ToHex(c.GestureViewMainPathColor),
@@ -131,7 +134,8 @@ namespace WGestures.App.Gui.Windows
                 {
                     ["actions"] = new JArray("ShortcutAction", "CopyAction", "PasteAction", "WindowAction", "LaunchAction", "PauseAction", "NoopAction"),
                     ["operations"] = new JArray(Operations.Concat(new[] { "toggle-fullscreen" })),
-                    ["matchers"] = new JArray("executable"), ["reorder"] = true, ["legacy"] = true, ["fullBackup"] = true
+                    ["matchers"] = new JArray("executable"), ["reorder"] = true, ["legacy"] = true, ["fullBackup"] = true,
+                    ["panelSkins"] = PanelSkins.Choices()
                 }
             };
             using (var sha = SHA256.Create())
@@ -184,6 +188,10 @@ namespace WGestures.App.Gui.Windows
                 case "middle-panel-enabled":
                     if (!Boolean(value) && c.PathTrackerTriggerButton == GestureTriggerButton.None) throw new ArgumentException("请至少保留一个手势按钮或中键面板。");
                     c.MiddlePanelEnabled = Boolean(value); break;
+                case "panel-skin":
+                    if (value == null || value.Type != JTokenType.String || !PanelSkins.IsValid((string)value))
+                        throw new ArgumentException("未知面板皮肤。");
+                    c.Config.Set(ConfigKeys.PanelSkin, (string)value); break;
                 case "direction-mode": var mode = Number(value, 4, 8); if (mode != 4 && mode != 8) throw new ArgumentException("仅支持四方向或八方向。"); c.GestureParserEnable8DirGesture = mode == 8; break;
                 case "start-threshold": c.PathTrackerInitialValidMove = (int)Number(value, 2, 100); break;
                 case "path-color": c.GestureViewMainPathColor = ColorValue(value); break;
@@ -201,6 +209,7 @@ namespace WGestures.App.Gui.Windows
                 default: throw new ArgumentException("未知设置项。");
             }
             c.Config.Save();
+            if (key == "panel-skin") c.NotifyPanelAppearanceChanged();
         }
 
         public JObject Mutate(string method, JObject p)

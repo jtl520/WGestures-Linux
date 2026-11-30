@@ -244,6 +244,7 @@
     </Compile>
     <Compile Include="Gui\Windows\SettingsFormController.cs" />
     <Compile Include="QuickPanel\PanelConfig.cs" />
+    <Compile Include="QuickPanel\PanelSkin.cs" />
     <Compile Include="QuickPanel\UrlFavicon.cs" />
     <Compile Include="QuickPanel\ApplicationPickerDialog.cs">
       <SubType>Form</SubType>
@@ -272,6 +273,9 @@
     </Compile>
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="..\gnome-extension\defaults\panel-skins.json">
+      <LogicalName>CrossGestures.PanelSkins.json</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="Gui\Windows\CommandViews\CmdCommandView.resx">
       <DependentUpon>CmdCommandView.cs</DependentUpon>
     </EmbeddedResource>

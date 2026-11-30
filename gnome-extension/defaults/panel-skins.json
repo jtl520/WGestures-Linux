@@ -1,0 +1,12 @@
+{
+  "systemLight": {"background":"#ffffff","text":"#263040","muted":"#768195","line":"#e6eaf2","hover":"#edf2ff","hoverLine":"#edf2ff","accent":"#7394ec","empty":"#ffffff","tile":"#ffffff","tileLine":"#ffffff","header":"#ffffff","headerText":"#768195","radius":24,"tileRadius":14},
+  "systemDark": {"background":"#252a35","text":"#f1f3f8","muted":"#aab3c4","line":"#3b4352","hover":"#36435e","hoverLine":"#36435e","accent":"#7394ec","empty":"#252a35","tile":"#252a35","tileLine":"#252a35","header":"#252a35","headerText":"#aab3c4","radius":24,"tileRadius":14},
+  "skins": [
+    {"id":"frost","name":"霜白","background":"#ffffff","text":"#263345","muted":"#727f91","line":"#e7ebf2","hover":"#edf3ff","hoverLine":"#d8e5ff","accent":"#406edb","empty":"#f5f7fb","tile":"#ffffff","tileLine":"#ffffff","header":"#ffffff","headerText":"#727f91","radius":20,"tileRadius":12},
+    {"id":"graphite","name":"石墨","background":"#292a2e","text":"#eeedf0","muted":"#a8a6b0","line":"#414248","hover":"#3b3b40","hoverLine":"#626067","accent":"#e4d3b1","empty":"#303136","tile":"#292a2e","tileLine":"#292a2e","header":"#292a2e","headerText":"#d0cdd3","radius":14,"tileRadius":8,"underline":true},
+    {"id":"navy","name":"墨蓝","background":"#172b42","text":"#e1ecf7","muted":"#9cbbd2","line":"#35516b","hover":"#25445f","hoverLine":"#5a91b6","accent":"#79cbf0","empty":"#1d344d","tile":"#1b314a","tileLine":"#28415b","header":"#172b42","headerText":"#9cbbd2","radius":14,"tileRadius":9},
+    {"id":"cream","name":"奶油","background":"#fbf4e7","text":"#56483b","muted":"#8b7561","line":"#e6d8c4","hover":"#f1e1ca","hoverLine":"#d6b998","accent":"#bb7549","empty":"#f4ebdc","tile":"#fbf4e7","tileLine":"#fbf4e7","header":"#fbf4e7","headerText":"#8b7561","radius":22,"tileRadius":15,"emptyDashed":true},
+    {"id":"celadon","name":"青瓷","background":"#edf5ef","text":"#2e5146","muted":"#678277","line":"#ccded3","hover":"#d9ebe0","hoverLine":"#9fc6b1","accent":"#3d806a","empty":"#e4eee7","tile":"#edf5ef","tileLine":"#edf5ef","header":"#edf5ef","headerText":"#2e5146","radius":18,"tileRadius":10,"underline":true},
+    {"id":"violet","name":"暮紫","background":"#f0edfa","text":"#4a4268","muted":"#817697","line":"#dcd5ee","hover":"#e1d6f5","hoverLine":"#baa2de","accent":"#8b66c2","empty":"#e8e2f5","tile":"#f0edfa","tileLine":"#f0edfa","header":"#e8e0f6","headerText":"#72608f","radius":24,"tileRadius":17}
+  ]
+}

@@ -91,7 +91,8 @@ internal static class WindowsCompactPanelSmoke
             try
             {
                 theme.SetValue("AppsUseLightTheme", 1, RegistryValueKind.DWord);
-                using (panel = new QuickPanelForm())
+                var selectedSkin = "system";
+                using (panel = new QuickPanelForm(() => selectedSkin))
                 {
                     var previousHeight = 0;
                     for (var count = 0; count <= 16; count++)
@@ -108,9 +109,26 @@ internal static class WindowsCompactPanelSmoke
                     Show(Config(7), center);
                     var compactSize = panel.Size;
                     var bytes = File.ReadAllBytes(AppSettings.PanelConfigFilePath);
+                    var handle = panel.Handle;
+                    var bounds = panel.Bounds;
+                    foreach (var skin in new[] { "frost", "graphite", "navy", "cream", "celadon", "violet" })
+                    {
+                        selectedSkin = skin;
+                        panel.RefreshAppearance(); Pump();
+                        Check(panel.Visible && panel.Handle == handle, "Skin change recreated or closed the panel");
+                        Check(panel.Bounds == bounds, "Skin change moved the panel");
+                        Check(panel.BackColor == PanelSkins.Resolve(skin, false).Color("background"), "Skin color not applied");
+                        Check(bytes.SequenceEqual(File.ReadAllBytes(AppSettings.PanelConfigFilePath)), "Skin change edited shortcuts");
+                        Snapshot("windows-skin-" + skin);
+                    }
+                    selectedSkin = "system"; panel.RefreshAppearance(); Pump();
                     Field<Button>("_expand").PerformClick(); Pump();
                     Check(panel.Height > compactSize.Height, "Expand must grow panel");
                     Check(Field<Button[]>("_tiles").Count(t => t.Visible) == 16, "Expand must expose every slot");
+                    var expandedBounds = panel.Bounds;
+                    selectedSkin = "graphite"; panel.RefreshAppearance(); Pump();
+                    Check(panel.Bounds == expandedBounds && Field<bool>("_expanded"), "Live skin change reset expansion");
+                    selectedSkin = "system"; panel.RefreshAppearance(); Pump();
                     Snapshot("windows-expanded");
                     Field<Button>("_expand").PerformClick(); Pump();
                     Check(panel.Size == compactSize, "Collapse must restore compact size");
@@ -159,7 +177,7 @@ internal static class WindowsCompactPanelSmoke
                     File.WriteAllText(Path.Combine(output,"result.json"), JsonConvert.SerializeObject(new {
                         passed=true, checks, toggles=200, toggleTotalMs=timer.ElapsedMilliseconds,
                         beforeGdi,afterGdi,screen=area.ToString(), layoutScales=new[]{100,125,150,200},
-                        nativeDpi=Field<uint>("_appliedDpi")}, Formatting.Indented));
+                        nativeDpi=Field<uint>("_appliedDpi"), skinsTested=6, liveSkinChange=true}, Formatting.Indented));
                 }
                 Console.WriteLine("Compact native layout/visual/resource checks passed: " + checks);
                 return 0;

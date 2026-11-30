@@ -18,6 +18,7 @@ New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
 $exe = Join-Path $OutputDirectory 'WindowsCompactPanelSmoke.exe'
 $source = Join-Path $repo 'WGestures.App\QuickPanel'
 & $CompilerPath /nologo /target:exe "/out:$exe" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
+    "/resource:$repo\gnome-extension\defaults\panel-skins.json,CrossGestures.PanelSkins.json" "$source\PanelSkin.cs" `
     "/reference:$NewtonsoftPath" "$source\PanelConfig.cs" "$source\UrlFavicon.cs" `
     "$source\ApplicationPickerDialog.cs" "$source\PanelItemDialog.cs" "$source\QuickPanelForm.cs" `
     "$PSScriptRoot\WindowsCompactPanelSmoke.cs"

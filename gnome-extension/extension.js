@@ -71,7 +71,7 @@ export default class WGesturesExtension extends Extension {
         this._overlay = new GestureOverlay(this._settings);
         this._replayGuard = new ReplayGuard();
         this._panelCandidate = null;
-        this._panel = new QuickPanel();
+        this._panel = new QuickPanel(null, this._settings);
 
         const clutterContext = global.stage.get_context?.() || global.stage.context;
         const backend = clutterContext?.get_backend?.() || Clutter.get_default_backend?.();

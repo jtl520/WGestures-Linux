@@ -608,6 +608,13 @@ namespace WGestures.App.Gui.Windows
         }
 
 
+        public event Action PanelAppearanceChanged;
+        internal void NotifyPanelAppearanceChanged()
+        {
+            var handler = PanelAppearanceChanged;
+            if (handler != null) handler();
+        }
+
         public event PropertyChangedEventHandler PropertyChanged;
 
         [NotifyPropertyChangedInvocator]

@@ -25,6 +25,14 @@
       <default>true</default>
       <summary>Reserve the middle mouse button for the quick panel</summary>
     </key>
+    <key name="panel-skin" type="s">
+      <choices>
+        <choice value="system"/><choice value="frost"/><choice value="graphite"/>
+        <choice value="navy"/><choice value="cream"/><choice value="celadon"/><choice value="violet"/>
+      </choices>
+      <default>'system'</default>
+      <summary>Built-in quick-panel skin, or follow the system appearance</summary>
+    </key>
     <key name="direction-mode" type="i">
       <range min="4" max="8"/>
       <default>8</default>

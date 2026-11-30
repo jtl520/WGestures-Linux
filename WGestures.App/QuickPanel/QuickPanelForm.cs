@@ -14,7 +14,10 @@ namespace WGestures.App.QuickPanel
     {
         internal bool Empty;
         internal float LayoutScale = 1;
-        internal Color MutedColor, HoverColor, LineColor;
+        internal Color MutedColor, HoverColor, LineColor, AccentColor, HoverLineColor,
+            TileColor, TileLineColor, EmptyColor, HoverTextColor;
+        internal int CornerRadius = 14;
+        internal bool Underline, EmptyDashed, BuiltIn;
         private bool _hover;
         internal CompactTile() { DoubleBuffered = true; }
         protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -26,20 +29,29 @@ namespace WGestures.App.QuickPanel
             var g = e.Graphics;
             g.Clear(BackColor);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var path = QuickPanelForm.RoundedPath(new RectangleF(1, 1, Width - 2, Height - 2), 14 * LayoutScale))
+            var highlighted = _hover || (Focused && ShowFocusCues);
+            using (var path = QuickPanelForm.RoundedPath(new RectangleF(1, 1, Width - 2, Height - 2), CornerRadius * LayoutScale))
             {
-                if (_hover || (Focused && ShowFocusCues))
-                    using (var brush = new SolidBrush(HoverColor)) g.FillPath(brush, path);
+                using (var brush = new SolidBrush(highlighted ? HoverColor : Empty ? EmptyColor : TileColor))
+                    g.FillPath(brush, path);
+                using (var pen = new Pen(highlighted ? HoverLineColor : Empty && BuiltIn ? LineColor : TileLineColor)
+                    { DashStyle = Empty && EmptyDashed && !highlighted ? DashStyle.Dash : DashStyle.Solid })
+                    g.DrawPath(pen, path);
+                if (highlighted && Underline)
+                    using (var pen = new Pen(AccentColor, 2 * LayoutScale))
+                        g.DrawLine(pen, CornerRadius * LayoutScale, Height - 3 * LayoutScale,
+                            Width - CornerRadius * LayoutScale, Height - 3 * LayoutScale);
                 if (Focused && ShowFocusCues)
-                    using (var pen = new Pen(Color.FromArgb(115, 148, 236))) g.DrawPath(pen, path);
+                    using (var pen = new Pen(AccentColor)) g.DrawPath(pen, path);
             }
             var size = 36 * LayoutScale;
             var rect = new RectangleF((Width - size) / 2, 10 * LayoutScale, size, size);
             if (Empty)
             {
-                using (var path = QuickPanelForm.RoundedPath(rect, 11 * LayoutScale))
-                using (var pen = new Pen(LineColor) { DashStyle = DashStyle.Dash }) g.DrawPath(pen, path);
-                using (var pen = new Pen(MutedColor, Math.Max(1, LayoutScale)))
+                if (!BuiltIn)
+                    using (var path = QuickPanelForm.RoundedPath(rect, 11 * LayoutScale))
+                    using (var pen = new Pen(LineColor) { DashStyle = DashStyle.Dash }) g.DrawPath(pen, path);
+                using (var pen = new Pen(highlighted ? HoverTextColor : MutedColor, Math.Max(1, LayoutScale)))
                 {
                     var cx = rect.Left + size / 2; var cy = rect.Top + size / 2; var arm = 5 * LayoutScale;
                     g.DrawLine(pen, cx - arm, cy, cx + arm, cy); g.DrawLine(pen, cx, cy - arm, cx, cy + arm);
@@ -49,7 +61,7 @@ namespace WGestures.App.QuickPanel
             using (var format = new StringFormat { Alignment = StringAlignment.Center,
                 LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter,
                 FormatFlags = StringFormatFlags.NoWrap })
-            using (var brush = new SolidBrush(Empty ? MutedColor : ForeColor))
+            using (var brush = new SolidBrush(highlighted ? HoverTextColor : Empty ? MutedColor : ForeColor))
                 g.DrawString(Text, Font, brush, new RectangleF(3, 52 * LayoutScale, Width - 6, 24 * LayoutScale), format);
         }
     }
@@ -89,6 +101,9 @@ namespace WGestures.App.QuickPanel
         private Color _muted;
         private Color _line;
         private Font _panelFont;
+        private readonly Func<string> _getSkin;
+        private int _cornerRadius = 24;
+        private Color _headerColor;
 
         private const int LogicalWidth = 380;
         private const int LogicalHeight = 182;
@@ -107,8 +122,9 @@ namespace WGestures.App.QuickPanel
         /// </summary>
         internal bool Editing { get { return _editing || _menuActionPending; } }
 
-        public QuickPanelForm()
+        public QuickPanelForm(Func<string> getSkin = null)
         {
+            _getSkin = getSkin ?? (() => "system");
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -179,8 +195,11 @@ namespace WGestures.App.QuickPanel
         {
             base.OnPaint(e);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var path = RoundedPath(new RectangleF(.5F, .5F, Width - 1, Height - 1), ScaleLogical(24)))
+            using (var path = RoundedPath(new RectangleF(.5F, .5F, Width - 1, Height - 1), ScaleLogical(_cornerRadius)))
             using (var pen = new Pen(_line)) e.Graphics.DrawPath(pen, path);
+            using (var path = RoundedPath(new RectangleF(ScaleLogical(14), ScaleLogical(10),
+                Width - ScaleLogical(28), ScaleLogical(30)), ScaleLogical(9)))
+            using (var brush = new SolidBrush(_headerColor)) e.Graphics.FillPath(brush, path);
             using (var pen = new Pen(_line))
                 e.Graphics.DrawLine(pen, ScaleLogical(16), _count.Top - ScaleLogical(5),
                     Width - ScaleLogical(16), _count.Top - ScaleLogical(5));
@@ -211,26 +230,44 @@ namespace WGestures.App.QuickPanel
             try { dark = Convert.ToInt32(Microsoft.Win32.Registry.GetValue(
                 @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
                 "AppsUseLightTheme", 1)) == 0; } catch { }
-            BackColor = dark ? Color.FromArgb(37, 42, 53) : Color.White;
-            ForeColor = dark ? Color.FromArgb(241, 243, 248) : Color.FromArgb(38, 48, 64);
-            _muted = dark ? Color.FromArgb(170, 179, 196) : Color.FromArgb(118, 129, 149);
-            _line = dark ? Color.FromArgb(59, 67, 82) : Color.FromArgb(230, 234, 242);
-            var hover = dark ? Color.FromArgb(54, 67, 94) : Color.FromArgb(237, 242, 255);
+            var skin = PanelSkins.Resolve(_getSkin(), dark);
+            if (_cornerRadius != skin.Radius) { _cornerRadius = skin.Radius; _tilesDirty = true; }
+            BackColor = skin.Color("background"); ForeColor = skin.Color("text");
+            _muted = skin.Color("muted"); _line = skin.Color("line");
+            _headerColor = skin.Color("header");
+            var hover = skin.Color("hover");
             if (SystemInformation.HighContrast)
             { BackColor = SystemColors.Window; ForeColor = _muted = SystemColors.WindowText;
-              _line = SystemColors.WindowText; hover = SystemColors.Highlight; }
-            _heading.ForeColor = _count.ForeColor = _escape.ForeColor = _muted;
-            _expand.ForeColor = _muted;
-            _expand.BackColor = BackColor;
+              _line = SystemColors.WindowText; hover = SystemColors.Highlight; _headerColor = BackColor; }
+            _count.ForeColor = _escape.ForeColor = _muted;
+            _heading.ForeColor = _expand.ForeColor = SystemInformation.HighContrast ? ForeColor : skin.Color("headerText");
+            _heading.BackColor = _expand.BackColor = _headerColor;
             _expand.FlatAppearance.MouseOverBackColor = hover;
+            _expand.FlatAppearance.MouseDownBackColor = hover;
             foreach (CompactTile tile in _tiles)
             {
                 if (tile == null) continue;
                 tile.BackColor = BackColor; tile.ForeColor = ForeColor;
                 tile.MutedColor = _muted; tile.HoverColor = hover; tile.LineColor = _line;
+                tile.CornerRadius = skin.TileRadius; tile.Underline = skin.Underline;
+                tile.EmptyDashed = skin.EmptyDashed; tile.BuiltIn = skin.Id != null;
+                tile.AccentColor = SystemInformation.HighContrast ? SystemColors.HighlightText : skin.Color("accent");
+                tile.HoverLineColor = SystemInformation.HighContrast ? hover : skin.Color("hoverLine");
+                tile.TileColor = SystemInformation.HighContrast ? BackColor : skin.Color("tile");
+                tile.TileLineColor = SystemInformation.HighContrast ? _line : skin.Color("tileLine");
+                tile.EmptyColor = SystemInformation.HighContrast ? BackColor : skin.Color("empty");
+                tile.HoverTextColor = SystemInformation.HighContrast ? SystemColors.HighlightText : ForeColor;
                 tile.Invalidate();
             }
             Invalidate(true);
+        }
+
+        public void RefreshAppearance()
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired) { BeginInvoke(new Action(RefreshAppearance)); return; }
+            ApplyAppearance();
+            LayoutPanel();
         }
 
         private void LayoutPanel()
@@ -258,7 +295,7 @@ namespace WGestures.App.QuickPanel
             }
             foreach (CompactTile tile in _tiles)
             { tile.Margin = new Padding(ScaleLogical(2)); tile.LayoutScale = _scale; }
-            using (var path = RoundedPath(new RectangleF(0, 0, Width, Height), ScaleLogical(24)))
+            using (var path = RoundedPath(new RectangleF(0, 0, Width, Height), ScaleLogical(_cornerRadius)))
             { var old = Region; Region = new Region(path); if (old != null) old.Dispose(); }
             if (_panelVisible)
             {

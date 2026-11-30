@@ -5,9 +5,11 @@ BUILD_DIR := build/$(UUID)
 
 check:
 	python3 tools/check-python.py
+	python3 tools/build-panel-skins.py --check
 	node --check gnome-extension/extension.js
 	node --check gnome-extension/prefs.js
 	node --check settings-ui/app.js
+	node --check gnome-extension/shell/panel.js
 	glib-compile-schemas --strict --dry-run gnome-extension/schemas
 
 test: test-python test-js

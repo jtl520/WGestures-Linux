@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import subprocess
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
@@ -16,6 +17,13 @@ output.mkdir(parents=True, exist_ok=True)
 temporary = tempfile.TemporaryDirectory(prefix="crossgestures-ui-")
 os.environ["XDG_CONFIG_HOME"] = temporary.name
 os.environ["GSETTINGS_BACKEND"] = "memory"
+if not args.installed:
+    schema_dir = Path(temporary.name) / "schemas"
+    schema_dir.mkdir()
+    schema = Path(__file__).resolve().parents[1] / "gnome-extension/schemas/org.gnome.shell.extensions.wgestures.gschema.xml"
+    (schema_dir / schema.name).write_bytes(schema.read_bytes())
+    subprocess.run(["glib-compile-schemas", "--strict", str(schema_dir)], check=True)
+    os.environ["GSETTINGS_SCHEMA_DIR"] = str(schema_dir)
 sys.path.insert(0, "/usr/lib/wgestures" if args.installed else str(Path(__file__).resolve().parents[1] / "linux"))
 
 from wgestures.webprefs import SettingsWindow, Gtk, GLib, WebKit2
@@ -82,10 +90,16 @@ script = r"""
   check(state.profiles.length===2,'Application was not saved');
   await mutate('profileDelete',{id:state.profiles[1].id});
   document.querySelector('[data-page="general"]').click();
+  const skin=document.querySelector('select[aria-label="面板皮肤"]');
+  check(skin && skin.options.length===7,'Skin picker missing');
+  for(const name of ['frost','graphite','navy','cream','celadon','violet','system']) {
+    skin.value=name;skin.dispatchEvent(new Event('change'));
+    await wait(()=>!busy);check(state.settings['panel-skin']===name,'Skin was not applied');
+  }
   const width=document.querySelector('input[aria-label="轨迹宽度"]');width.value='6.5';width.dispatchEvent(new Event('change'));
   await wait(()=>!busy);check(state.settings['path-width']===6.5,'Setting was not saved');
   await mutate('setting',{key:'path-width',value:4});
-  window.__smoke={done:true,ok:true,checks:9};
+  window.__smoke={done:true,ok:true,checks:17};
  } catch(error) {window.__smoke={done:true,ok:false,error:error.stack};}
 })();
 'started';

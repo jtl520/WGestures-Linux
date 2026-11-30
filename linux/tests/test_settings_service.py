@@ -99,6 +99,22 @@ class SettingsServiceTests(unittest.TestCase):
         self.change("setting", key="path-width", value=6.5)
         self.assertEqual(6.5, self.settings.get("path-width"))
 
+    def test_skin_choices_validate_and_preserve_gestures(self):
+        before = self.service.snapshot()
+        self.assertEqual("system", before["settings"]["panel-skin"])
+        choices = before["capabilities"]["panelSkins"]
+        self.assertEqual(["system", "frost", "graphite", "navy", "cream", "celadon", "violet"],
+                         [skin["id"] for skin in choices])
+        original = Path(self.store.path).read_bytes()
+        for skin in choices:
+            result = self.change("setting", key="panel-skin", value=skin["id"])
+            self.assertEqual(skin["id"], result["settings"]["panel-skin"])
+        for invalid in ("unknown", "", None, {}, 0):
+            with self.assertRaisesRegex(ValueError, "皮肤"):
+                self.change("setting", key="panel-skin", value=invalid)
+        self.assertEqual("violet", self.settings.get("panel-skin"))
+        self.assertEqual(original, Path(self.store.path).read_bytes())
+
     def test_reorder_and_reset_preserve_general_settings(self):
         snapshot = self.change("gestureMove", profileId="global", id="gesture-paste", delta=-1)
         self.assertEqual("gesture-paste", snapshot["profiles"][0]["gestures"][0]["id"])

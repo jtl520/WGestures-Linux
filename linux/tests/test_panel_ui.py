@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 LINUX_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -281,6 +282,44 @@ class PanelLaunchTests(unittest.TestCase):
             self.assertEqual(store.load()["config"]["slots"], [None] * 16)
         finally:
             panel.destroy()
+
+    def test_builtin_skins_update_open_panel_without_changing_focus_or_slots(self):
+        from wgestures.panel_skins import SKIN_CHOICES, resolve_skin
+        from gi.repository import Gdk, Gtk
+        from Xlib import display
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no X display")
+        selected = ["system"]
+        panel = QuickPanel(get_skin=lambda: selected[0])
+        panel.store = PanelStore(os.path.join(self.directory, "skins.json"))
+        connection = display.Display()
+        try:
+            panel.show_at(400, 300)
+            panel._toggle_expanded(None)
+            while Gtk.events_pending(): Gtk.main_iteration()
+            original = Path(panel.store.path).read_bytes()
+            grid = panel._grid
+            window = panel.get_window().get_xid()
+            bounds = (panel.get_position(), panel.get_size())
+            for choice in SKIN_CHOICES[1:]:
+                selected[0] = choice["id"]
+                panel.refresh_appearance()
+                while Gtk.events_pending(): Gtk.main_iteration()
+                self.assertTrue(panel.get_visible())
+                self.assertTrue(panel._expanded)
+                self.assertIs(grid, panel._grid)
+                self.assertEqual(window, connection.get_input_focus().focus.id)
+                self.assertEqual(bounds, (panel.get_position(), panel.get_size()))
+                expected = Gdk.RGBA()
+                expected.parse(resolve_skin(choice["id"])["background"])
+                actual = panel.get_child().get_style_context().get_background_color(Gtk.StateFlags.NORMAL)
+                self.assertEqual(expected.to_string(), actual.to_string())
+                self.assertEqual(original, Path(panel.store.path).read_bytes())
+            selected[0] = "not-a-skin"
+            panel.refresh_appearance()  # Safe system fallback for an older/invalid preference.
+        finally:
+            panel.destroy()
+            connection.close()
 
     def test_admin_launch_reports_missing_pkexec(self):
         executable = os.path.join(self.directory, "admin-tool")

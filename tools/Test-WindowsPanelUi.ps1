@@ -16,6 +16,8 @@ $output = Join-Path $outputDirectory 'WindowsPanelUiSmoke.exe'
 New-Item -ItemType Directory -Force -Path $outputDirectory | Out-Null
 
 & $compiler /nologo /target:exe "/out:$output" `
+    "/resource:$repoRoot\gnome-extension\defaults\panel-skins.json,CrossGestures.PanelSkins.json" `
+    (Join-Path $repoRoot 'WGestures.App\QuickPanel\PanelSkin.cs') `
     /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
     "/reference:$newtonsoft" `
     (Join-Path $repoRoot 'WGestures.App\QuickPanel\PanelConfig.cs') `

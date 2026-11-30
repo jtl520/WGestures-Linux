@@ -14,6 +14,7 @@ from .config import ACTION_TYPES, WINDOW_OPERATIONS, create_default_config, norm
 from .gesture import DIRECTIONS, GestureRecognizer, gesture_key
 from .portable import export_portable_config, import_config
 from .settings import DEFAULTS, Settings
+from .panel_skins import SKINS, SKIN_CHOICES
 from .shortcut import normalize_accelerator, display_accelerator
 from .storage import ConfigStore
 
@@ -69,7 +70,8 @@ class SettingsService(object):
         return {"platform": "Ubuntu / Linux", "version": __version__, "revision": self._revision(config),
                 "settings": self._values(), "profiles": profiles,
                 "capabilities": {"actions": list(ACTION_TYPES), "operations": list(WINDOW_OPERATIONS),
-                                 "matchers": list(MATCHERS), "reorder": True, "legacy": True}}
+                                 "matchers": list(MATCHERS), "reorder": True, "legacy": True,
+                                 "panelSkins": SKIN_CHOICES}}
 
     def _save(self, config):
         used = set(g["actionId"] for p in self._profiles(config) for g in p["gestures"])
@@ -98,6 +100,9 @@ class SettingsService(object):
         elif key in ("path-color", "invalid-path-color"):
             if not isinstance(value, str) or not re.match(r"^#[0-9a-fA-F]{6}$", value):
                 raise ValueError("颜色必须为 #RRGGBB。")
+        elif key == "panel-skin":
+            if not isinstance(value, str) or value not in ["system"] + list(SKINS):
+                raise ValueError("未知面板皮肤。")
         elif key == "trigger-buttons":
             if not isinstance(value, list) or len(set(value)) != len(value) or any(b not in ("right", "x1", "x2") for b in value):
                 raise ValueError("触发按钮无效。")

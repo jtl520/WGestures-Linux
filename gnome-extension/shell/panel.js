@@ -35,10 +35,17 @@ const FILE_MANAGER_DESKTOP_IDS = Object.freeze([
     'pcmanfm.desktop',
 ]);
 
+const skinFile = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent()
+    .resolve_relative_path('defaults/panel-skins.json');
+const [, skinBytes] = skinFile.load_contents(null);
+const skinIds = new Set(JSON.parse(new TextDecoder().decode(skinBytes)).skins.map(skin => skin.id));
+
 
 export class QuickPanel {
-    constructor(onClosed = null) {
+    constructor(onClosed = null, settings = null) {
         this._onClosed = onClosed;
+        this._settings = settings;
+        this._desktopSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
         this._store = new PanelStore();
         this._config = null;
         this._dirty = true;
@@ -52,6 +59,8 @@ export class QuickPanel {
             style_class: 'wgestures-quick-panel',
         });
         Main.uiGroup.add_child(this.actor);
+        this._skinSignal = settings?.connect('changed::panel-skin', () => this._refreshAppearance());
+        this._desktopSignal = this._desktopSettings.connect('changed::color-scheme', () => this._refreshAppearance());
         this._itemMenu = null;
         this._itemMenuManager = new PopupMenu.PopupMenuManager(this.actor);
         this._layout = {
@@ -83,10 +92,7 @@ export class QuickPanel {
 
     showAt(x, y) {
         this._anchor = [x, y];
-        const dark = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'})
-            .get_string('color-scheme') === 'prefer-dark';
-        if (dark) this.actor.add_style_class_name('wgestures-panel-dark');
-        else this.actor.remove_style_class_name('wgestures-panel-dark');
+        this._refreshAppearance();
         const monitorIndex = global.display.get_monitor_index_for_rect(new Mtk.Rectangle({
             x: Math.floor(x), y: Math.floor(y), width: 1, height: 1,
         }));
@@ -121,10 +127,17 @@ export class QuickPanel {
             return;
         this._layout = layout;
         this.actor.set_style(
-            `spacing: ${layout.spacing}px; padding: ${layout.padding}px; ` +
-            `border-radius: ${layout.radius}px;`
+            `spacing: ${layout.spacing}px; padding: ${layout.padding}px;`
         );
         this._dirty = true;
+    }
+
+    _refreshAppearance() {
+        const skin = this._settings?.get_string('panel-skin') || 'system';
+        const dark = this._desktopSettings.get_string('color-scheme') === 'prefer-dark';
+        const extra = skinIds.has(skin) ? ` wgestures-skin-${skin}` : dark ? ' wgestures-panel-dark' : '';
+        // CSS restyles the existing actors, keeping focus, menus and expansion.
+        this.actor.set_style_class_name('wgestures-quick-panel' + extra);
     }
 
     close() {
@@ -155,6 +168,9 @@ export class QuickPanel {
     }
 
     destroy() {
+        if (this._skinSignal) this._settings.disconnect(this._skinSignal);
+        this._desktopSettings.disconnect(this._desktopSignal);
+        this._settings = this._desktopSettings = null;
         this._monitor?.cancel();
         this._monitor = null;
         this._itemMenu?.destroy();
@@ -227,7 +243,7 @@ export class QuickPanel {
             reactive: true,
             can_focus: true,
             track_hover: true,
-            style_class: 'wgestures-quick-panel-tile',
+            style_class: 'wgestures-quick-panel-tile' + (item ? '' : ' wgestures-panel-empty'),
             style: `width: ${this._layout.tileWidth}px; ` +
                 `height: ${this._layout.tileHeight}px; ` +
                 `padding: ${Math.max(5, this._layout.spacing)}px;`,

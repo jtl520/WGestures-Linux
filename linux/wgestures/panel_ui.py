@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import threading
 import time
+import cairo
 
 import gi
 gi.require_version("Gdk", "3.0")
@@ -17,7 +18,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk
 from .panel import (PANEL_ITEM_TYPES, PANEL_SLOT_COUNT, PanelStore,
                     default_panel_label, favicon_cache_path, favicon_url,
                     find_running_process_pid, is_valid_favicon, normalize_panel,
-                    panel_item_from_drop_uri)
+                    panel_item_from_drop_uri, visible_panel_rows)
 
 
 TYPE_LABELS = {
@@ -57,11 +58,11 @@ _FILE_MANAGER_FALLBACK_COMMANDS = (
 
 def panel_layout_for_area(width, height):
     """Return adaptive GTK panel dimensions for a logical monitor area."""
-    scale = max(0.68, min(1.35, min(width, height) / 900.0))
+    scale = max(0.85, min(1.25, min(width, height) / 1080.0))
     return (
-        int(round(104 * scale)), int(round(92 * scale)),
-        int(round(40 * scale)), max(5, int(round(8 * scale))),
-        max(8, int(round(12 * scale))),
+        int(round(84 * scale)), int(round(84 * scale)),
+        int(round(36 * scale)), max(3, int(round(4 * scale))),
+        max(8, int(round(10 * scale))),
     )
 
 
@@ -714,6 +715,19 @@ class QuickPanel(Gtk.Window):
         self.set_resizable(False)
         self.set_border_width(12)
         self.set_name("crossgestures-quick-panel")
+        self._expanded = False
+        self._theme_signature = None
+        self._css = Gtk.CssProvider()
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+            self.set_app_paintable(True)
+            self.connect("draw", self._clear_background)
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, self._css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.connect("destroy", lambda *_args:
+                     Gtk.StyleContext.remove_provider_for_screen(screen, self._css))
         self.store = PanelStore()
         self.config = None
         self.on_closed = on_closed
@@ -739,6 +753,10 @@ class QuickPanel(Gtk.Window):
         self.connect("focus-out-event", self._focus_out)
 
     def show_at(self, x, y):
+        if not self.get_visible() and self._expanded:
+            self._expanded = False
+            self._config_changed = True
+            self._grid = None
         self._closing = False
         self._shown_at = time.monotonic()
         self._activated_once = False
@@ -749,15 +767,74 @@ class QuickPanel(Gtk.Window):
         monitor = display.get_monitor_at_point(int(x), int(y))
         area = monitor.get_workarea()
         self._apply_monitor_layout(area)
+        self._apply_style()
         if self._grid is None or self._config_changed:
             self._rebuild_tiles()
         self.show_all()
         self.realize()
-        width, height = self.get_size()
+        natural = self.get_preferred_size()[1]
+        width, height = natural.width, natural.height
+        self.resize(width, height)
         left = max(area.x, min(int(x - width / 2), area.x + area.width - width))
         top = max(area.y, min(int(y - height / 2), area.y + area.height - height))
         self.move(left, top)
         self.present()
+
+    @staticmethod
+    def _clear_background(_widget, context):
+        context.set_operator(cairo.OPERATOR_SOURCE)
+        context.set_source_rgba(0, 0, 0, 0)
+        context.paint()
+        context.set_operator(cairo.OPERATOR_OVER)
+        return False
+
+    def _apply_style(self):
+        settings = Gtk.Settings.get_default()
+        dark = (settings.get_property("gtk-application-prefer-dark-theme") or
+                "dark" in (settings.get_property("gtk-theme-name") or "").lower())
+        signature = (bool(dark), self._tile_width)
+        if signature == self._theme_signature:
+            return
+        self._theme_signature = signature
+        bg, text, muted, line, hover = (
+            ("#252a35", "#f1f3f8", "#aab3c4", "#3b4352", "#36435e") if dark else
+            ("#ffffff", "#263040", "#768195", "#e6eaf2", "#edf2ff"))
+        font = max(11, round(13 * self._tile_width / 84))
+        css = """
+        #crossgestures-quick-panel { background: transparent; }
+        #crossgestures-quick-panel .panel-card {
+          background: BG; color: TEXT; border: 1px solid LINE;
+          border-radius: 24px; padding: 12px;
+          box-shadow: 0 3px 9px rgba(0,0,0,0.14); font-size: FONTpx;
+        }
+        #crossgestures-quick-panel button {
+          background: transparent; background-image: none; color: TEXT;
+          border: 1px solid transparent; border-radius: 14px;
+          box-shadow: none; text-shadow: none; padding: 5px;
+          min-width: 0; min-height: 0; transition: background 120ms ease;
+        }
+        #crossgestures-quick-panel button:hover { background: HOVER; }
+        #crossgestures-quick-panel button:focus { border-color: #7394ec; }
+        #crossgestures-quick-panel button:active { background: HOVER; }
+        #crossgestures-quick-panel .panel-empty { color: MUTED; }
+        #crossgestures-quick-panel .panel-header { color: MUTED; padding: 0 3px 6px; }
+        #crossgestures-quick-panel .panel-footer {
+          color: MUTED; font-size: 11px; border-top: 1px solid LINE;
+          padding: 9px 3px 0; margin-top: 8px;
+        }
+        #crossgestures-quick-panel .panel-expand { padding: 5px 8px; color: MUTED; }
+        """
+        for key, value in (("BG", bg), ("TEXT", text), ("MUTED", muted),
+                           ("LINE", line), ("HOVER", hover), ("FONT", str(font))):
+            css = css.replace(key, value)
+        self._css.load_from_data(css.encode("utf-8"))
+
+    def _toggle_expanded(self, _button):
+        self._expanded = not self._expanded
+        x, y = self.get_position()
+        width, height = self.get_size()
+        self._rebuild_tiles()
+        self.show_at(x + width / 2, y + height / 2)
 
     def _apply_monitor_layout(self, area):
         # GTK coordinates are logical pixels, so work from the monitor's
@@ -782,13 +859,32 @@ class QuickPanel(Gtk.Window):
                         column_spacing=self._grid_spacing)
         grid.set_column_homogeneous(True)
         grid.set_row_homogeneous(True)
-        for index, item in enumerate(self.config["slots"]):
+        rows = visible_panel_rows(self.config["slots"], self._expanded)
+        for index, item in enumerate(self.config["slots"][:rows * 4]):
             button = self._tile(index, item)
             grid.attach(button, index % 4, index // 4, 1, 1)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.get_style_context().add_class("panel-card")
+        header = Gtk.Box()
+        header.get_style_context().add_class("panel-header")
+        header.pack_start(Gtk.Label(label="快捷启动", xalign=0), True, True, 0)
+        expand = Gtk.Button(label="完成" if self._expanded else "展开")
+        expand.get_style_context().add_class("panel-expand")
+        expand.set_tooltip_text("收起末尾空行" if self._expanded else "显示全部 16 个位置")
+        expand.connect("clicked", self._toggle_expanded)
+        header.pack_end(expand, False, False, 0)
+        card.pack_start(header, False, False, 0)
+        card.pack_start(grid, False, False, 0)
+        footer = Gtk.Box()
+        footer.get_style_context().add_class("panel-footer")
+        count = sum(item is not None for item in self.config["slots"])
+        footer.pack_start(Gtk.Label(label="{0} 个快捷项".format(count)), False, False, 0)
+        footer.pack_end(Gtk.Label(label="Esc 关闭"), False, False, 0)
+        card.pack_start(footer, False, False, 0)
         child = self.get_child()
         if child:
             self.remove(child)
-        self.add(grid)
+        self.add(card)
         self._grid = grid
         self._config_changed = False
 
@@ -871,11 +967,13 @@ class QuickPanel(Gtk.Window):
                        TYPE_LABELS[item["type"]] + "：" + item["target"])
             button.set_tooltip_text(item["label"] + "\n" + details)
         else:
-            image = Gtk.Image.new_from_icon_name("list-add", Gtk.IconSize.DIALOG)
-            image.set_pixel_size(self._icon_size)
-            image.set_opacity(0.35)
+            button.get_style_context().add_class("panel-empty")
+            image = Gtk.Image.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU)
+            image.set_pixel_size(max(16, self._icon_size // 2))
+            image.set_opacity(0.65)
             box.pack_start(image, True, True, 0)
-            box.pack_start(Gtk.Label(label=""), False, False, 0)
+            box.pack_start(Gtk.Label(label="添加"), False, False, 0)
+            button.set_tooltip_text("点击新建，或把文件拖进来")
         button.add(box)
         button.drag_dest_set(
             Gtk.DestDefaults.ALL, [_URI_LIST_TARGET], Gdk.DragAction.COPY)
@@ -931,7 +1029,7 @@ class QuickPanel(Gtk.Window):
         return self._editing or self._dialog_active
 
     def _tile_press(self, button, event, index, item):
-        if event.button != 3:
+        if event.button != 3 and not (event.button == 1 and item is None):
             return False
         self._editing = True
         self._menu_action_invoked = False

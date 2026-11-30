@@ -80,8 +80,21 @@ internal static class WindowsPanelUiSmoke
         var small = QuickPanelForm.CalculateLayoutScale(new Size(800, 600), 96);
         var standard = QuickPanelForm.CalculateLayoutScale(new Size(1920, 1080), 96);
         var highDpi = QuickPanelForm.CalculateLayoutScale(new Size(3840, 2160), 192);
-        if (!(small < 1F && standard > 1F && highDpi > standard))
+        if (!(small < 1F && standard >= 1F && highDpi > standard))
             throw new InvalidOperationException("Quick-panel monitor scaling is not adaptive.");
+        for (var count = 0; count <= 16; count++)
+        {
+            var config = PanelConfig.Empty();
+            for (var index = 0; index < count; index++)
+                config.Slots[index] = new PanelItem { Label = "Test", Type = PanelItemTypes.Url, Target = "https://example.com" };
+            if (QuickPanelForm.VisibleRows(config, false) != Math.Min(4, count / 4 + 1) ||
+                QuickPanelForm.VisibleRows(config, true) != 4)
+                throw new InvalidOperationException("Compact row boundaries are incorrect: " + count);
+        }
+        var sparse = PanelConfig.Empty();
+        sparse.Slots[15] = new PanelItem { Label = "Last" };
+        if (QuickPanelForm.VisibleRows(sparse, false) != 4)
+            throw new InvalidOperationException("Sparse slots must keep their positions.");
     }
 
     private static void Tick(object sender, EventArgs args)

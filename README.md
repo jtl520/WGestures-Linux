@@ -1,6 +1,6 @@
 # CrossGestures — Linux 与 Windows
 
-2.2.1 将桌面、任务栏／Dock、设置页及托盘统一为橙色转折轨迹图标。
+2.2.2 将中键快捷面板改为紧凑浮岛：四列排列，自动收起末尾空行，保留原有 16 个位置。
 托盘提供深浅色单色版和暂停标记，两个平台共用同一图形母版。
 
 2.2.0 的默认设置窗口在 Ubuntu/X11、Ubuntu/GNOME Wayland 和 Windows 10/11
@@ -22,9 +22,9 @@ Linux 与 Windows 构建彼此独立，并由各自的 CI 工作流验证。
 两端设置界面都可导入、导出 `.cgestures` 跨平台配置；通用手势可直接迁移，
 平台专属动作会明确报告并安全跳过。
 
-Windows、GNOME 46 Wayland 和 GTK3/X11 都提供独立的 4×4 中键快捷面板。
-在“常规”设置中启用“中键面板”后，短按中键会在鼠标附近显示 16 个格子；
-格子可启动软件、打开文件、文件夹或 HTTP/HTTPS 网址。空格右键直接提供这四种
+Windows、GNOME 46 Wayland 和 GTK3/X11 都提供独立的紧凑中键快捷面板。
+在“常规”设置中启用“中键面板”后，短按中键会在鼠标附近显示四列快捷项；末尾空行自动收起，整行填满时保留下一行用于添加，最多 16 个位置。点击“展开”可显示全部位置，再次打开恢复紧凑布局；
+格子可启动软件、打开文件、文件夹或 HTTP/HTTPS 网址。空格点击或右键直接提供这四种
 新建动作，已有格子右键可编辑或删除；Windows 和 GTK3/X11 面板支持把文件、
 文件夹或 .desktop 启动器拖到空格子创建条目（网址链接拖入会成为网址格子），
 GNOME Wayland 面板暂不支持拖放。悬停格子会显示编辑对话框里填写的
@@ -47,7 +47,7 @@ Linux 的“启动软件”还支持没有 `.desktop` 项的程序：在“选�
 再次中键、Esc、点击面板外或执行动作会关闭
 面板。启用期间中键不再参与
 手势；关闭开关后中键完全交还系统，右键和 X1/X2 手势保持不变。
-4×4 面板会按鼠标所在显示器的可用区域自动缩放：小屏缩小、大屏适度放大，
+面板会按鼠标所在显示器的可用区域自动缩放：小屏缩小、大屏适度放大，
 并设置上下限防止极端尺寸。Windows 托盘、Linux/X11 托盘和 GNOME 顶栏菜单
 都提供“弹出快捷面板”，中键无法被捕获时仍可从后台菜单打开。
 
@@ -78,7 +78,7 @@ Windows 8.1 已结束系统安全支持，而且 GitHub Actions 没有对应 Run
 下载并运行：
 
 ```text
-CrossGestures-2.2.1.0-Windows-Setup.exe
+CrossGestures-2.2.2.0-Windows-Setup.exe
 ```
 
 安装器会请求一次管理员权限并安装到 Program Files，以保证手势覆盖 Codex、管理员
@@ -92,7 +92,7 @@ Windows 11 可能把托盘图标放入隐藏区域；也可以从开始菜单打
 ### Windows
 
 先从托盘菜单退出 CrossGestures，然后在“设置 → 应用 → 已安装的应用”中搜索
-完整名称 `CrossGestures version 2.2.1.0` 并卸载。如果 Windows 应用列表尚未刷新，
+完整名称 `CrossGestures version 2.2.2.0` 并卸载。如果 Windows 应用列表尚未刷新，
 可直接运行 Program Files 安装目录中的卸载器：
 
 ```powershell
@@ -135,12 +135,12 @@ echo "$XDG_CURRENT_DESKTOP / $XDG_SESSION_TYPE"
 ### 2. 下载并安装
 
 从 [GitHub Releases](https://github.com/jtl520/WGestures-Linux/releases/latest)
-下载 `wgestures_2.2.1_all.deb`，保存到“下载”目录，然后运行：
+下载 `wgestures_2.2.2_all.deb`，保存到“下载”目录，然后运行：
 
 ```sh
 cd ~/Downloads
 sudo apt update
-sudo apt install ./wgestures_2.2.1_all.deb
+sudo apt install ./wgestures_2.2.2_all.deb
 ```
 
 必须使用 `apt install ./文件名.deb`，文件名前的 `./` 不能省略。APT 会自动安装
@@ -198,7 +198,7 @@ wgestures --settings
 从仓库的 **Releases** 页面下载：
 
 ```text
-wgestures_2.2.1_all.deb
+wgestures_2.2.2_all.deb
 ```
 
 联网安装时依赖会由 APT 自动解决：
@@ -206,7 +206,7 @@ wgestures_2.2.1_all.deb
 ```sh
 cd ~/Downloads
 sudo apt update
-sudo apt install ./wgestures_2.2.1_all.deb
+sudo apt install ./wgestures_2.2.2_all.deb
 wgestures --diagnose
 ```
 

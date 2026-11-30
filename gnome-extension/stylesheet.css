@@ -13,9 +13,11 @@
 .wgestures-quick-panel {
   spacing: 8px;
   padding: 12px;
-  border-radius: 16px;
-  background-color: rgba(32, 36, 44, 0.96);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  border-radius: 24px;
+  color: #263040;
+  background-color: #ffffff;
+  border: 1px solid #e6eaf2;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
 }
 
 .wgestures-quick-panel-row {
@@ -27,12 +29,12 @@
   height: 92px;
   padding: 8px;
   border-radius: 12px;
-  background-color: rgba(255, 255, 255, 0.10);
+  background-color: transparent;
 }
 
 .wgestures-quick-panel-tile:hover,
 .wgestures-quick-panel-tile:focus {
-  background-color: rgba(255, 255, 255, 0.20);
+  background-color: #edf2ff;
 }
 
 .wgestures-quick-panel-tile-content {
@@ -45,5 +47,16 @@
 }
 
 .wgestures-quick-panel-empty-icon {
-  opacity: 0.35;
+  opacity: 0.65;
 }
+
+.wgestures-panel-header { color: #768195; padding: 4px 6px 10px; }
+.wgestures-panel-expand { border-radius: 8px; padding: 0 6px; }
+.wgestures-panel-expand:hover { background-color: #edf2ff; }
+.wgestures-panel-footer { color: #768195; font-size: 11px; border-top: 1px solid #e6eaf2; padding: 10px 6px 2px; margin-top: 8px; }
+.wgestures-panel-dark { color: #f1f3f8; background-color: #252a35; border-color: #3b4352; }
+.wgestures-panel-dark .wgestures-quick-panel-tile:hover,
+.wgestures-panel-dark .wgestures-quick-panel-tile:focus,
+.wgestures-panel-dark .wgestures-panel-expand:hover { background-color: #36435e; }
+.wgestures-panel-dark .wgestures-panel-header,
+.wgestures-panel-dark .wgestures-panel-footer { color: #aab3c4; border-color: #3b4352; }

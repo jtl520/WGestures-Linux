@@ -69,6 +69,7 @@ try {
     & (Join-Path $PSScriptRoot 'Test-WindowsWindowActions.ps1') -Configuration $Configuration
     & (Join-Path $PSScriptRoot 'Test-WindowsPanelDialogs.ps1')
     & (Join-Path $PSScriptRoot 'Test-WindowsPanelUi.ps1')
+    & (Join-Path $PSScriptRoot 'Test-WindowsCompactPanel.ps1')
 
     if ($Configuration -ne 'Release') {
         & (Join-Path $PSScriptRoot 'Test-WindowsBuild.ps1') -SourceOnly

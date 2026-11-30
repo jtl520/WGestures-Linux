@@ -190,8 +190,8 @@ class PanelLaunchTests(unittest.TestCase):
         small = panel_layout_for_area(800, 600)
         standard = panel_layout_for_area(1920, 1080)
         large = panel_layout_for_area(3840, 2160)
-        self.assertLess(small[0], 104)
-        self.assertGreater(standard[0], 104)
+        self.assertLess(small[0], standard[0])
+        self.assertEqual(standard[0], 84)
         self.assertGreater(large[0], standard[0])
         self.assertEqual(panel_layout_for_area(320, 240),
                          panel_layout_for_area(800, 600))
@@ -218,7 +218,7 @@ class PanelLaunchTests(unittest.TestCase):
             long_size = panel.get_size()
             widths = [child.get_allocated_width()
                       for child in panel._grid.get_children()]
-            self.assertEqual(len(widths), 16)
+            self.assertEqual(len(widths), 4)
             self.assertEqual(len(set(widths)), 1)
 
             config["slots"][0]["label"] = "A"
@@ -227,6 +227,58 @@ class PanelLaunchTests(unittest.TestCase):
             while panel_ui.Gtk.events_pending():
                 panel_ui.Gtk.main_iteration()
             self.assertEqual(panel.get_size(), long_size)
+        finally:
+            panel.destroy()
+
+    def test_compact_panel_counts_sparse_slots_expansion_and_screen_edges(self):
+        from wgestures.panel import visible_panel_rows
+        from gi.repository import Gdk, Gtk
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no X display")
+        def settle():
+            deadline = time.monotonic() + 0.08
+            while time.monotonic() < deadline:
+                while Gtk.events_pending(): Gtk.main_iteration()
+                time.sleep(0.002)
+        store = PanelStore(os.path.join(self.directory, "compact.json"))
+        panel = QuickPanel()
+        panel.store = store
+        try:
+            previous_height = 0
+            for count in range(17):
+                config = {"schemaVersion": 1, "slots": [None] * 16}
+                for index in range(count):
+                    config["slots"][index] = {"id": str(index), "type": "url",
+                        "label": "中文 Long label " * 10, "target": "https://example.com"}
+                store.save(config)
+                panel.show_at(99999, 99999)
+                settle()
+                rows = min(4, count // 4 + 1)
+                self.assertEqual(len(panel._grid.get_children()), rows * 4)
+                self.assertGreaterEqual(panel.get_size().height, previous_height)
+                previous_height = panel.get_size().height
+                area = panel.get_display().get_monitor_at_point(0, 0).get_workarea()
+                x, y = panel.get_position()
+                self.assertLessEqual(x + panel.get_size().width, area.x + area.width)
+                self.assertLessEqual(y + panel.get_size().height, area.y + area.height)
+            sparse = [None] * 16
+            sparse[15] = store.load()["config"]["slots"][15]
+            self.assertEqual(visible_panel_rows(sparse), 4)
+            store.save({"schemaVersion": 1, "slots": sparse})
+            panel.show_at(0, 0)
+            self.assertEqual(panel.config["slots"], sparse)
+            store.save({"schemaVersion": 1, "slots": [None] * 16})
+            panel.show_at(0, 0)
+            settle()
+            compact = panel.get_size()
+            panel._toggle_expanded(None)
+            settle()
+            self.assertEqual(len(panel._grid.get_children()), 16)
+            self.assertGreater(panel.get_size().height, compact.height)
+            panel._toggle_expanded(None)
+            settle()
+            self.assertEqual(panel.get_size(), compact)
+            self.assertEqual(store.load()["config"]["slots"], [None] * 16)
         finally:
             panel.destroy()
 

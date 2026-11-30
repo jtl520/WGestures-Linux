@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -9,6 +10,50 @@ using System.Windows.Forms;
 
 namespace WGestures.App.QuickPanel
 {
+    internal sealed class CompactTile : Button
+    {
+        internal bool Empty;
+        internal float LayoutScale = 1;
+        internal Color MutedColor, HoverColor, LineColor;
+        private bool _hover;
+        internal CompactTile() { DoubleBuffered = true; }
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var path = QuickPanelForm.RoundedPath(new RectangleF(1, 1, Width - 2, Height - 2), 14 * LayoutScale))
+            {
+                if (_hover || (Focused && ShowFocusCues))
+                    using (var brush = new SolidBrush(HoverColor)) g.FillPath(brush, path);
+                if (Focused && ShowFocusCues)
+                    using (var pen = new Pen(Color.FromArgb(115, 148, 236))) g.DrawPath(pen, path);
+            }
+            var size = 36 * LayoutScale;
+            var rect = new RectangleF((Width - size) / 2, 10 * LayoutScale, size, size);
+            if (Empty)
+            {
+                using (var path = QuickPanelForm.RoundedPath(rect, 11 * LayoutScale))
+                using (var pen = new Pen(LineColor) { DashStyle = DashStyle.Dash }) g.DrawPath(pen, path);
+                using (var pen = new Pen(MutedColor, Math.Max(1, LayoutScale)))
+                {
+                    var cx = rect.Left + size / 2; var cy = rect.Top + size / 2; var arm = 5 * LayoutScale;
+                    g.DrawLine(pen, cx - arm, cy, cx + arm, cy); g.DrawLine(pen, cx, cy - arm, cx, cy + arm);
+                }
+            }
+            else if (Image != null) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(Image, rect); }
+            using (var format = new StringFormat { Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter,
+                FormatFlags = StringFormatFlags.NoWrap })
+            using (var brush = new SolidBrush(Empty ? MutedColor : ForeColor))
+                g.DrawString(Text, Font, brush, new RectangleF(3, 52 * LayoutScale, Width - 6, 24 * LayoutScale), format);
+        }
+    }
+
     internal sealed class QuickPanelForm : Form
     {
         private readonly PanelStore _store = new PanelStore();
@@ -35,9 +80,18 @@ namespace WGestures.App.QuickPanel
         private float _scale = 1F;
         private uint _appliedDpi;
         private Size _appliedWorkingAreaSize;
+        private bool _expanded;
+        private int _visibleRows = 1;
+        private readonly Label _heading = new Label { Text = "快捷启动", TextAlign = ContentAlignment.MiddleLeft };
+        private readonly Button _expand = new Button { Text = "展开", FlatStyle = FlatStyle.Flat, TabStop = true };
+        private readonly Label _count = new Label { TextAlign = ContentAlignment.MiddleLeft };
+        private readonly Label _escape = new Label { Text = "Esc 关闭", TextAlign = ContentAlignment.MiddleRight };
+        private Color _muted;
+        private Color _line;
+        private Font _panelFont;
 
-        private const int LogicalWidth = 464;
-        private const int LogicalHeight = 416;
+        private const int LogicalWidth = 380;
+        private const int LogicalHeight = 182;
 
         public event Action<bool> PanelVisibilityChanged;
         public Action<string> NotifyError { get; set; }
@@ -63,17 +117,16 @@ namespace WGestures.App.QuickPanel
             KeyPreview = true;
             DoubleBuffered = true;
             ClientSize = new Size(LogicalWidth, LogicalHeight);
-            Padding = new Padding(12);
-            BackColor = Color.FromArgb(42, 48, 58);
-            Font = SystemFonts.MessageBoxFont;
+            Padding = Padding.Empty;
+            Text = "CrossGestures 快捷启动";
 
-            _grid.Dock = DockStyle.Fill;
+            _grid.Margin = Padding.Empty;
             _grid.ColumnCount = 4;
             _grid.RowCount = 4;
             for (var index = 0; index < 4; index++)
             {
                 _grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
-                _grid.RowStyles.Add(new RowStyle(SizeType.Percent, 25));
+                _grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
             }
             for (var index = 0; index < PanelConfig.SlotCount; index++)
             {
@@ -81,6 +134,16 @@ namespace WGestures.App.QuickPanel
                 _grid.Controls.Add(_tiles[index], index % 4, index / 4);
             }
             Controls.Add(_grid);
+            Controls.AddRange(new Control[] { _heading, _expand, _count, _escape });
+            _expand.FlatAppearance.BorderSize = 0;
+            _expand.AccessibleName = "显示全部 16 个位置";
+            _expand.Click += delegate
+            {
+                _expanded = !_expanded;
+                _tilesDirty = true;
+                UpdateTiles();
+            };
+            ApplyAppearance();
             // 失焦自动收起依赖 Deactivate 事件；截图工具等全屏覆盖层可能
             // 吞掉失焦通知。加一个低频看门狗：可见且非编辑状态、失焦超过
             // 一小段宽限时间仍未收回时强制收起。
@@ -107,12 +170,112 @@ namespace WGestures.App.QuickPanel
 
         protected override bool ShowWithoutActivation { get { return _priming; } }
 
+        protected override CreateParams CreateParams
+        {
+            get { var value = base.CreateParams; value.ClassStyle |= 0x20000; return value; }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var path = RoundedPath(new RectangleF(.5F, .5F, Width - 1, Height - 1), ScaleLogical(24)))
+            using (var pen = new Pen(_line)) e.Graphics.DrawPath(pen, path);
+            using (var pen = new Pen(_line))
+                e.Graphics.DrawLine(pen, ScaleLogical(16), _count.Top - ScaleLogical(5),
+                    Width - ScaleLogical(16), _count.Top - ScaleLogical(5));
+        }
+
+        internal static GraphicsPath RoundedPath(RectangleF bounds, float radius)
+        {
+            var path = new GraphicsPath();
+            var d = Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height));
+            path.AddArc(bounds.Left, bounds.Top, d, d, 180, 90);
+            path.AddArc(bounds.Right - d, bounds.Top, d, d, 270, 90);
+            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+            path.AddArc(bounds.Left, bounds.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        internal static int VisibleRows(PanelConfig config, bool expanded)
+        {
+            if (expanded) return 4;
+            var last = config.Slots.FindLastIndex(item => item != null);
+            return Math.Min(4, Math.Max(1, (last + 5) / 4));
+        }
+
+        private void ApplyAppearance()
+        {
+            var dark = false;
+            try { dark = Convert.ToInt32(Microsoft.Win32.Registry.GetValue(
+                @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "AppsUseLightTheme", 1)) == 0; } catch { }
+            BackColor = dark ? Color.FromArgb(37, 42, 53) : Color.White;
+            ForeColor = dark ? Color.FromArgb(241, 243, 248) : Color.FromArgb(38, 48, 64);
+            _muted = dark ? Color.FromArgb(170, 179, 196) : Color.FromArgb(118, 129, 149);
+            _line = dark ? Color.FromArgb(59, 67, 82) : Color.FromArgb(230, 234, 242);
+            var hover = dark ? Color.FromArgb(54, 67, 94) : Color.FromArgb(237, 242, 255);
+            if (SystemInformation.HighContrast)
+            { BackColor = SystemColors.Window; ForeColor = _muted = SystemColors.WindowText;
+              _line = SystemColors.WindowText; hover = SystemColors.Highlight; }
+            _heading.ForeColor = _count.ForeColor = _escape.ForeColor = _muted;
+            _expand.ForeColor = _muted;
+            _expand.BackColor = BackColor;
+            _expand.FlatAppearance.MouseOverBackColor = hover;
+            foreach (CompactTile tile in _tiles)
+            {
+                if (tile == null) continue;
+                tile.BackColor = BackColor; tile.ForeColor = ForeColor;
+                tile.MutedColor = _muted; tile.HoverColor = hover; tile.LineColor = _line;
+                tile.Invalidate();
+            }
+            Invalidate(true);
+        }
+
+        private void LayoutPanel()
+        {
+            var center = new Point(Left + Width / 2, Top + Height / 2);
+            ClientSize = new Size(ScaleLogical(LogicalWidth), ScaleLogical(94 + 88 * _visibleRows));
+            _heading.Bounds = new Rectangle(ScaleLogical(20), ScaleLogical(12), ScaleLogical(230), ScaleLogical(28));
+            var expandWidth = Math.Max(52, ScaleLogical(56));
+            _expand.Bounds = new Rectangle(Width - ScaleLogical(14) - expandWidth,
+                ScaleLogical(10), expandWidth, Math.Max(26, ScaleLogical(30)));
+            _grid.Bounds = new Rectangle(ScaleLogical(14), ScaleLogical(44), Width - ScaleLogical(28), ScaleLogical(88 * _visibleRows));
+            _count.Bounds = new Rectangle(ScaleLogical(20), Height - ScaleLogical(35), ScaleLogical(210), ScaleLogical(23));
+            _escape.Bounds = new Rectangle(Width - ScaleLogical(100), _count.Top, ScaleLogical(80), _count.Height);
+            for (var row = 0; row < 4; row++)
+                _grid.RowStyles[row].Height = row < _visibleRows ? ScaleLogical(88) : 0;
+            var fontSize = Math.Max(11, ScaleLogical(12));
+            // Control.Font ignores equal-value assignments. Disposing the old
+            // equal font would therefore leave the controls holding a dead GDI font.
+            if (_panelFont == null || Math.Abs(_panelFont.Size - fontSize) > .01F)
+            {
+                var previousFont = _panelFont;
+                _panelFont = new Font("Segoe UI", fontSize, FontStyle.Regular, GraphicsUnit.Pixel);
+                Font = _panelFont;
+                if (previousFont != null) previousFont.Dispose();
+            }
+            foreach (CompactTile tile in _tiles)
+            { tile.Margin = new Padding(ScaleLogical(2)); tile.LayoutScale = _scale; }
+            using (var path = RoundedPath(new RectangleF(0, 0, Width, Height), ScaleLogical(24)))
+            { var old = Region; Region = new Region(path); if (old != null) old.Dispose(); }
+            if (_panelVisible)
+            {
+                var area = Screen.FromPoint(center).WorkingArea;
+                Location = new Point(Math.Max(area.Left, Math.Min(center.X - Width / 2, area.Right - Width)),
+                    Math.Max(area.Top, Math.Min(center.Y - Height / 2, area.Bottom - Height)));
+            }
+            Invalidate();
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
                 _tooltip.Dispose();
                 _focusWatch.Dispose();
+                if (_panelFont != null) _panelFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -156,10 +319,12 @@ namespace WGestures.App.QuickPanel
 
         public void ShowAt(Point point)
         {
+            if (!_panelVisible && _expanded) { _expanded = false; _tilesDirty = true; }
             var timer = Stopwatch.StartNew();
             var warnings = ReloadConfigIfChanged();
             var configMs = timer.ElapsedMilliseconds;
             ApplyDpiForPoint(point);
+            ApplyAppearance();
             var dpiMs = timer.ElapsedMilliseconds - configMs;
             if (_tilesDirty) UpdateTiles();
             var tilesMs = timer.ElapsedMilliseconds - configMs - dpiMs;
@@ -218,7 +383,7 @@ namespace WGestures.App.QuickPanel
 
         private Button CreateTile(int index)
         {
-            var button = new Button
+            var button = new CompactTile
             {
                 Dock = DockStyle.Fill,
                 Margin = new Padding(ScaleLogical(4)),
@@ -228,9 +393,8 @@ namespace WGestures.App.QuickPanel
                 ImageAlign = ContentAlignment.MiddleCenter,
                 TextAlign = ContentAlignment.BottomCenter,
                 FlatStyle = FlatStyle.Flat,
-                ForeColor = Color.White,
-                BackColor = Color.FromArgb(62, 70, 83),
-                Image = PlusIcon(ScaleLogical(40)),
+                Image = PlusIcon(ScaleLogical(36)),
+                Empty = true,
             };
             button.FlatAppearance.BorderSize = 0;
             _tooltip.SetToolTip(button, TileTooltip(null));
@@ -238,6 +402,11 @@ namespace WGestures.App.QuickPanel
             button.DragEnter += TileDragEnter;
             button.DragDrop += TileDragDrop;
             button.MouseUp += TileMouseUp;
+            button.KeyUp += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space)
+                { e.Handled = true; TileMouseUp(sender, new MouseEventArgs(MouseButtons.Left, 1, 0, 0, 0)); }
+            };
             return button;
         }
 
@@ -247,15 +416,23 @@ namespace WGestures.App.QuickPanel
             _grid.SuspendLayout();
             try
             {
-                var size = ScaleLogical(40);
+                var size = ScaleLogical(36);
+                _visibleRows = VisibleRows(_config, _expanded);
                 for (var index = 0; index < PanelConfig.SlotCount; index++)
                 {
                     var item = _config.Slots[index];
                     var button = _tiles[index];
-                    button.Text = item == null ? string.Empty : item.Label;
+                    button.Text = item == null ? "添加" : item.Label;
                     button.Image = item == null ? PlusIcon(size) : IconFor(item, size);
+                    ((CompactTile)button).Empty = item == null;
+                    button.Visible = index < _visibleRows * 4;
+                    button.AccessibleName = item == null ? "添加第 " + (index + 1) + " 个快捷项" : item.Label;
                     _tooltip.SetToolTip(button, TileTooltip(item));
                 }
+                _expand.Text = _expanded ? "完成" : "展开";
+                _tooltip.SetToolTip(_expand, _expanded ? "收起末尾空行" : "显示全部 16 个位置");
+                _count.Text = _config.Slots.Count(item => item != null) + " 个快捷项";
+                LayoutPanel();
             }
             finally { _grid.ResumeLayout(true); }
             _tilesDirty = false;
@@ -266,7 +443,7 @@ namespace WGestures.App.QuickPanel
             var button = (Button)sender;
             var index = (int)button.Tag;
             var item = _config.Slots[index];
-            if (e.Button == MouseButtons.Right)
+            if (e.Button == MouseButtons.Right || (e.Button == MouseButtons.Left && item == null))
             {
                 ShowItemMenu(button, index, item);
                 return;
@@ -733,7 +910,7 @@ namespace WGestures.App.QuickPanel
                 BeginInvoke(new Action(delegate
                 {
                     if (IsDisposed) return;
-                    if (size != ScaleLogical(40))
+                    if (size != ScaleLogical(36))
                     {
                         _tilesDirty = true;
                         return;
@@ -781,7 +958,7 @@ namespace WGestures.App.QuickPanel
                 {
                     Type = PanelItemTypes.Url,
                     Target = target,
-                }, ScaleLogical(40));
+                }, ScaleLogical(36));
             });
         }
 
@@ -871,10 +1048,6 @@ namespace WGestures.App.QuickPanel
             _grid.SuspendLayout();
             try
             {
-                ClientSize = new Size(ScaleLogical(LogicalWidth), ScaleLogical(LogicalHeight));
-                Padding = new Padding(ScaleLogical(12));
-                foreach (var tile in _tiles)
-                    if (tile != null) tile.Margin = new Padding(ScaleLogical(4));
                 _tilesDirty = true;
             }
             finally
@@ -890,8 +1063,8 @@ namespace WGestures.App.QuickPanel
             var dpiScale = Math.Max(1F, dpiX / 96F);
             var logicalShortEdge = Math.Min(
                 workingArea.Width / dpiScale, workingArea.Height / dpiScale);
-            var monitorScale = Math.Max(0.68F,
-                Math.Min(1.35F, logicalShortEdge / 900F));
+            var monitorScale = Math.Max(0.85F,
+                Math.Min(1.25F, logicalShortEdge / 1080F));
             return dpiScale * monitorScale;
         }
 

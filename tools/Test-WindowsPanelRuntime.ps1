@@ -196,7 +196,7 @@ try {
     }).Count
     $panelWindow = @(Get-VisibleWindows $app.Id | Where-Object {
         $rect = Get-WindowRectangle $_
-        $rect -and $rect.Width -ge 350 -and $rect.Height -ge 300
+        $rect -and $rect.Width -ge 260 -and $rect.Height -ge 120
     } | Select-Object -First 1)
     $panelOpened = $panelWindow.Count -eq 1
     if ($panelOpened) {
@@ -228,7 +228,7 @@ try {
 
         $traceBeforeTile = $traceNow.Length
         $tileX = [int]($panelRectForGesture.Left + $panelRectForGesture.Width * 0.125)
-        $tileY = [int]($panelRectForGesture.Top + $panelRectForGesture.Height * 0.125)
+        $tileY = [int]($panelRectForGesture.Top + $panelRectForGesture.Width * 88 / 380)
         Send-AbsoluteMouseMove $tileX $tileY
         Start-Sleep -Milliseconds 50
         [CrossGesturesPanelNative]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
@@ -279,7 +279,7 @@ try {
         $candidate = @(Get-VisibleWindows $app.Id | Where-Object {
             $rect = Get-WindowRectangle $_
             $rect -and $rect.Contains($testX, $testY) -and
-                $rect.Width -ge 350 -and $rect.Height -ge 300
+                $rect.Width -ge 260 -and $rect.Height -ge 120
         } | Select-Object -First 1)
         if ($candidate.Count -ne 1) {
             $monitorBoundsPassed = $false

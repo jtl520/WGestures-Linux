@@ -83,8 +83,8 @@ def _mapped_root_windows(root):
         try:
             attributes = child.get_attributes()
             geometry = child.get_geometry()
-            if attributes.map_state == X.IsViewable and geometry.width >= 300 and \
-                    geometry.height >= 250:
+            if attributes.map_state == X.IsViewable and geometry.width >= 260 and \
+                    geometry.height >= 120:
                 result.add(int(child.id))
         except Exception:
             pass
@@ -124,10 +124,16 @@ def _panel_tile_center(window, root, column, row=0):
     translated = root.translate_coords(window, 0, 0)
     left = getattr(translated, "dst_x", getattr(translated, "x", 0))
     top = getattr(translated, "dst_y", getattr(translated, "y", 0))
-    # QuickPanel has four equal columns and rows. Keeping the calculation
-    # proportional makes the probe independent from GTK theme padding.
-    return (int(left + geometry.width * (column + 0.5) / 4.0),
-            int(top + geometry.height * (row + 0.5) / 4.0))
+    # Compact panel keeps four columns; the header/footer are outside the grid.
+    # Derive scaled targets from the test display and aim well inside each tile.
+    screen = root.get_geometry()
+    scale = max(0.85, min(1.25, min(screen.width, screen.height) / 1080.0))
+    tile = round(84 * scale)
+    gap = max(3, round(4 * scale))
+    border = max(8, round(10 * scale))
+    grid_left = (geometry.width - 4 * tile - 3 * gap) / 2
+    return (int(left + grid_left + column * (tile + gap) + tile / 2),
+            int(top + border + 47 + row * (tile + gap) + tile / 2))
 
 
 def _client_message_values(event):

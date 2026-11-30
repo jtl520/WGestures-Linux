@@ -21,6 +21,15 @@ PANEL_SLOT_COUNT = 16
 PANEL_ITEM_TYPES = ("application", "file", "folder", "url")
 
 
+def visible_panel_rows(slots, expanded=False):
+    """Keep slot positions, reserve an add position, trim only trailing rows."""
+    if expanded:
+        return 4
+    last = max((index for index, item in enumerate(slots[:PANEL_SLOT_COUNT])
+                if item is not None), default=-1)
+    return min(4, max(1, (last + 5) // 4))
+
+
 def create_default_panel():
     return {"schemaVersion": PANEL_SCHEMA_VERSION,
             "slots": [None for _index in range(PANEL_SLOT_COUNT)]}

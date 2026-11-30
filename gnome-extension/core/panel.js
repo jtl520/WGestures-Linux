@@ -2,6 +2,17 @@ export const PANEL_SCHEMA_VERSION = 1;
 export const PANEL_SLOT_COUNT = 16;
 export const PANEL_ITEM_TYPES = Object.freeze(['application', 'file', 'folder', 'url']);
 
+export function visiblePanelRows(slots, expanded = false) {
+    if (expanded)
+        return 4;
+    let last = -1;
+    slots.slice(0, PANEL_SLOT_COUNT).forEach((item, index) => {
+        if (item !== null && item !== undefined)
+            last = index;
+    });
+    return Math.min(4, Math.max(1, Math.floor((last + 5) / 4)));
+}
+
 export function createDefaultPanel() {
     return {schemaVersion: PANEL_SCHEMA_VERSION, slots: Array(PANEL_SLOT_COUNT).fill(null)};
 }

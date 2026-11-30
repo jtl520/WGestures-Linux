@@ -6,7 +6,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-import {matchesExecutableName, validPanelTarget} from '../core/panel.js';
+import {matchesExecutableName, validPanelTarget, visiblePanelRows} from '../core/panel.js';
 import {PanelStore} from './storage.js';
 
 
@@ -42,6 +42,7 @@ export class QuickPanel {
         this._store = new PanelStore();
         this._config = null;
         this._dirty = true;
+        this._expanded = false;
         this._faviconRequests = new Set();
         this.actor = new St.BoxLayout({
             vertical: true,
@@ -81,6 +82,11 @@ export class QuickPanel {
     }
 
     showAt(x, y) {
+        this._anchor = [x, y];
+        const dark = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'})
+            .get_string('color-scheme') === 'prefer-dark';
+        if (dark) this.actor.add_style_class_name('wgestures-panel-dark');
+        else this.actor.remove_style_class_name('wgestures-panel-dark');
         const monitorIndex = global.display.get_monitor_index_for_rect(new Mtk.Rectangle({
             x: Math.floor(x), y: Math.floor(y), width: 1, height: 1,
         }));
@@ -100,15 +106,15 @@ export class QuickPanel {
     }
 
     _applyMonitorLayout(area) {
-        const scale = Math.max(0.68, Math.min(1.35,
-            Math.min(area.width, area.height) / 900));
+        const scale = Math.max(0.85, Math.min(1.25,
+            Math.min(area.width, area.height) / 1080));
         const layout = {
-            tileWidth: Math.round(104 * scale),
-            tileHeight: Math.round(92 * scale),
-            iconSize: Math.round(40 * scale),
-            spacing: Math.max(5, Math.round(8 * scale)),
-            padding: Math.max(8, Math.round(12 * scale)),
-            radius: Math.max(10, Math.round(16 * scale)),
+            tileWidth: Math.round(84 * scale),
+            tileHeight: Math.round(84 * scale),
+            iconSize: Math.round(36 * scale),
+            spacing: Math.max(3, Math.round(4 * scale)),
+            padding: Math.max(10, Math.round(14 * scale)),
+            radius: Math.max(16, Math.round(24 * scale)),
         };
         const changed = Object.keys(layout).some(key => layout[key] !== this._layout[key]);
         if (!changed)
@@ -126,6 +132,7 @@ export class QuickPanel {
         if (!this.visible)
             return;
         this.actor.hide();
+        if (this._expanded) { this._expanded = false; this._dirty = true; }
         global.stage.set_key_focus(null);
         this._onClosed?.();
     }
@@ -168,7 +175,19 @@ export class QuickPanel {
         this._dirty = false;
         for (const child of this.actor.get_children())
             child.destroy();
-        for (let rowIndex = 0; rowIndex < 4; rowIndex++) {
+        const header = new St.BoxLayout({style_class: 'wgestures-panel-header'});
+        header.add_child(new St.Label({text: '快捷启动', x_expand: true}));
+        const expand = new St.Button({label: this._expanded ? '完成' : '展开',
+            can_focus: true, style_class: 'wgestures-panel-expand'});
+        expand.connect('clicked', () => {
+            this._expanded = !this._expanded;
+            this._dirty = true;
+            this.showAt(...this._anchor);
+        });
+        header.add_child(expand);
+        this.actor.add_child(header);
+        const rows = visiblePanelRows(this._config.slots, this._expanded);
+        for (let rowIndex = 0; rowIndex < rows; rowIndex++) {
             const row = new St.BoxLayout({
                 style_class: 'wgestures-quick-panel-row',
                 style: `spacing: ${this._layout.spacing}px;`,
@@ -179,6 +198,10 @@ export class QuickPanel {
                 row.add_child(this._tile(index, this._config.slots[index]));
             }
         }
+        const footer = new St.BoxLayout({style_class: 'wgestures-panel-footer'});
+        footer.add_child(new St.Label({text: `${this._config.slots.filter(Boolean).length} 个快捷项`, x_expand: true}));
+        footer.add_child(new St.Label({text: 'Esc 关闭'}));
+        this.actor.add_child(footer);
         for (const warning of loaded.warnings)
             Main.notifyError('CrossGestures 面板', warning);
     }
@@ -191,11 +214,11 @@ export class QuickPanel {
         });
         content.add_child(new St.Icon({
             gicon: item ? this._iconFor(item) : new Gio.ThemedIcon({name: 'list-add-symbolic'}),
-            icon_size: this._layout.iconSize,
+            icon_size: item ? this._layout.iconSize : Math.max(16, Math.round(this._layout.iconSize / 2)),
             style_class: item ? '' : 'wgestures-quick-panel-empty-icon',
         }));
         content.add_child(new St.Label({
-            text: item?.label || '',
+            text: item?.label || '添加',
             style_class: 'wgestures-quick-panel-label',
             style: `width: ${Math.max(56, this._layout.tileWidth - 20)}px;`,
         }));
@@ -211,7 +234,7 @@ export class QuickPanel {
         });
         button.connect('button-press-event', (_actor, event) => {
             const mouseButton = event.get_button();
-            if (mouseButton === 3) {
+            if (mouseButton === 3 || (mouseButton === 1 && !item)) {
                 this._showItemMenu(button, index, item);
                 return 1;
             }

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 LINUX_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -190,8 +191,8 @@ class PanelLaunchTests(unittest.TestCase):
         small = panel_layout_for_area(800, 600)
         standard = panel_layout_for_area(1920, 1080)
         large = panel_layout_for_area(3840, 2160)
-        self.assertLess(small[0], 104)
-        self.assertGreater(standard[0], 104)
+        self.assertLess(small[0], standard[0])
+        self.assertEqual(standard[0], 84)
         self.assertGreater(large[0], standard[0])
         self.assertEqual(panel_layout_for_area(320, 240),
                          panel_layout_for_area(800, 600))
@@ -218,7 +219,7 @@ class PanelLaunchTests(unittest.TestCase):
             long_size = panel.get_size()
             widths = [child.get_allocated_width()
                       for child in panel._grid.get_children()]
-            self.assertEqual(len(widths), 16)
+            self.assertEqual(len(widths), 4)
             self.assertEqual(len(set(widths)), 1)
 
             config["slots"][0]["label"] = "A"
@@ -229,6 +230,96 @@ class PanelLaunchTests(unittest.TestCase):
             self.assertEqual(panel.get_size(), long_size)
         finally:
             panel.destroy()
+
+    def test_compact_panel_counts_sparse_slots_expansion_and_screen_edges(self):
+        from wgestures.panel import visible_panel_rows
+        from gi.repository import Gdk, Gtk
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no X display")
+        def settle():
+            deadline = time.monotonic() + 0.08
+            while time.monotonic() < deadline:
+                while Gtk.events_pending(): Gtk.main_iteration()
+                time.sleep(0.002)
+        store = PanelStore(os.path.join(self.directory, "compact.json"))
+        panel = QuickPanel()
+        panel.store = store
+        try:
+            previous_height = 0
+            for count in range(17):
+                config = {"schemaVersion": 1, "slots": [None] * 16}
+                for index in range(count):
+                    config["slots"][index] = {"id": str(index), "type": "url",
+                        "label": "中文 Long label " * 10, "target": "https://example.com"}
+                store.save(config)
+                panel.show_at(99999, 99999)
+                settle()
+                rows = min(4, count // 4 + 1)
+                self.assertEqual(len(panel._grid.get_children()), rows * 4)
+                self.assertGreaterEqual(panel.get_size().height, previous_height)
+                previous_height = panel.get_size().height
+                area = panel.get_display().get_monitor_at_point(0, 0).get_workarea()
+                x, y = panel.get_position()
+                self.assertLessEqual(x + panel.get_size().width, area.x + area.width)
+                self.assertLessEqual(y + panel.get_size().height, area.y + area.height)
+            sparse = [None] * 16
+            sparse[15] = store.load()["config"]["slots"][15]
+            self.assertEqual(visible_panel_rows(sparse), 4)
+            store.save({"schemaVersion": 1, "slots": sparse})
+            panel.show_at(0, 0)
+            self.assertEqual(panel.config["slots"], sparse)
+            store.save({"schemaVersion": 1, "slots": [None] * 16})
+            panel.show_at(0, 0)
+            settle()
+            compact = panel.get_size()
+            panel._toggle_expanded(None)
+            settle()
+            self.assertEqual(len(panel._grid.get_children()), 16)
+            self.assertGreater(panel.get_size().height, compact.height)
+            panel._toggle_expanded(None)
+            settle()
+            self.assertEqual(panel.get_size(), compact)
+            self.assertEqual(store.load()["config"]["slots"], [None] * 16)
+        finally:
+            panel.destroy()
+
+    def test_builtin_skins_update_open_panel_without_changing_focus_or_slots(self):
+        from wgestures.panel_skins import SKIN_CHOICES, resolve_skin
+        from gi.repository import Gdk, Gtk
+        from Xlib import display
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no X display")
+        selected = ["system"]
+        panel = QuickPanel(get_skin=lambda: selected[0])
+        panel.store = PanelStore(os.path.join(self.directory, "skins.json"))
+        connection = display.Display()
+        try:
+            panel.show_at(400, 300)
+            panel._toggle_expanded(None)
+            while Gtk.events_pending(): Gtk.main_iteration()
+            original = Path(panel.store.path).read_bytes()
+            grid = panel._grid
+            window = panel.get_window().get_xid()
+            bounds = (panel.get_position(), panel.get_size())
+            for choice in SKIN_CHOICES[1:]:
+                selected[0] = choice["id"]
+                panel.refresh_appearance()
+                while Gtk.events_pending(): Gtk.main_iteration()
+                self.assertTrue(panel.get_visible())
+                self.assertTrue(panel._expanded)
+                self.assertIs(grid, panel._grid)
+                self.assertEqual(window, connection.get_input_focus().focus.id)
+                self.assertEqual(bounds, (panel.get_position(), panel.get_size()))
+                expected = Gdk.RGBA()
+                expected.parse(resolve_skin(choice["id"])["background"])
+                actual = panel.get_child().get_style_context().get_background_color(Gtk.StateFlags.NORMAL)
+                self.assertEqual(expected.to_string(), actual.to_string())
+                self.assertEqual(original, Path(panel.store.path).read_bytes())
+            selected[0] = "not-a-skin"
+            panel.refresh_appearance()  # Safe system fallback for an older/invalid preference.
+        finally:
+            panel.destroy()
+            connection.close()
 
     def test_admin_launch_reports_missing_pkexec(self):
         executable = os.path.join(self.directory, "admin-tool")
@@ -390,7 +481,7 @@ class PanelLaunchTests(unittest.TestCase):
             # 无窗口管理器的 Xvfb 里 focus-in 未必到达；无论哪种情况，
             # 未激活过的面板都不得被看门狗自动关闭。
             deadline = time.monotonic() + 3.6
-            with mock.patch.object(type(panel), "is_active",
+            with mock.patch.object(type(panel), "_has_keyboard_focus",
                                    return_value=False):
                 while time.monotonic() < deadline:
                     panel._watchdog_tick()
@@ -402,6 +493,58 @@ class PanelLaunchTests(unittest.TestCase):
                 self.assertFalse(panel.get_visible())
         finally:
             panel.destroy()
+
+    def test_escape_reopen_restores_focus_and_keyboard_grab_keeps_panel(self):
+        from gi.repository import Gdk, Gtk
+        from Xlib import X, XK, display
+        from Xlib.ext import xtest
+
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no X display")
+        fixture = Gtk.Window()
+        fixture.show_all()
+        panel = QuickPanel()
+        panel.store = PanelStore(os.path.join(self.directory, "escape-panel.json"))
+        connection = display.Display()
+
+        def settle():
+            deadline = time.monotonic() + 0.08
+            while time.monotonic() < deadline:
+                while Gtk.events_pending():
+                    Gtk.main_iteration()
+                time.sleep(0.005)
+
+        try:
+            Gdk.Display.get_default().sync()
+            settle()  # Finish the fixture's initial map/focus notifications.
+            previous = connection.create_resource_object("window", fixture.get_window().get_xid())
+            previous.set_input_focus(X.RevertToParent, X.CurrentTime)
+            connection.sync()
+            for _cycle in range(3):
+                panel.show_at(300, 300)
+                settle()
+                self.assertEqual(connection.get_input_focus().focus.id,
+                                 panel.get_window().get_xid())
+                result = connection.screen().root.grab_keyboard(
+                    False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)
+                self.assertEqual(result, X.GrabSuccess)
+                settle()
+                self.assertTrue(panel.get_visible())
+                connection.ungrab_keyboard(X.CurrentTime)
+                connection.sync()
+                settle()
+                key = connection.keysym_to_keycode(XK.string_to_keysym("Escape"))
+                xtest.fake_input(connection, X.KeyPress, key)
+                xtest.fake_input(connection, X.KeyRelease, key)
+                connection.sync()
+                settle()
+                self.assertFalse(panel.get_visible())
+                self.assertEqual(connection.get_input_focus().focus.id, previous.id)
+        finally:
+            connection.ungrab_keyboard(X.CurrentTime)
+            connection.close()
+            panel.destroy()
+            fixture.destroy()
 
     def test_icon_lookup_is_cached_per_target(self):
         folder = os.path.join(self.directory, "icon-cache")

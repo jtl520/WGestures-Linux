@@ -21,7 +21,7 @@ operating system's security lifecycle.
 ## Features
 
 - Right, X1 and X2 gesture triggers; right button is enabled by default.
-- Middle-button 4x4 quick panel, enabled by default for every desktop user
+- Compact middle-button panel with four columns and up to 16 stable slots, enabled by default for every desktop user
   (including root sessions), for launching desktop applications and
   opening files, folders, or HTTP/HTTPS URLs. Middle is never a gesture trigger
   while the panel option is enabled. Tiles show the configured description as a
@@ -110,13 +110,13 @@ sudo apt install build-essential debhelper libglib2.0-bin nodejs npm \
 make -f Makefile.ubuntu check
 make -f Makefile.ubuntu test
 make -f Makefile.ubuntu deb
-lintian ../wgestures_2.2.1_all.deb
+lintian ../wgestures_2.2.3_all.deb
 ```
 
 Install the same `Architecture: all` package on all supported targets:
 
 ```sh
-sudo apt install ../wgestures_2.2.1_all.deb
+sudo apt install ../wgestures_2.2.3_all.deb
 wgestures --diagnose
 ```
 
@@ -155,7 +155,7 @@ account, run the matrix against the built package:
 
 ```powershell
 .\tools\test-matrix.ps1 `
-  -PackagePath ..\wgestures_2.2.1_all.deb `
+  -PackagePath ..\wgestures_2.2.3_all.deb `
   -Ubuntu18User <vm-user> `
   -Ubuntu24Host <physical-host-ip> `
   -Ubuntu24User <physical-host-user>

@@ -73,7 +73,8 @@ class X11Backend(object):
         self.overlay = GestureOverlay(
             self.settings, self._cancel_for_monitor_change,
             self._record_frame_latency)
-        self.panel = QuickPanel(self._panel_closed)
+        self.panel = QuickPanel(self._panel_closed,
+                                get_skin=lambda: self.settings.get("panel-skin"))
         # 后台预热应用记录缓存：开机后第一次弹出面板不再扫描全部 desktop。
         prewarm_application_records_async()
         self._panel_candidate = None
@@ -107,6 +108,7 @@ class X11Backend(object):
             int(self.settings.get("segment-threshold")))
 
     def _connect_settings(self):
+        self.settings.connect("panel-skin", self.panel.refresh_appearance)
         for key in (
                 "enabled", "paused", "trigger-buttons", "direction-mode",
                 "start-threshold", "segment-threshold", "config-revision",

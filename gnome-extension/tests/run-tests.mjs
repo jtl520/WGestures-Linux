@@ -8,13 +8,25 @@ import {createDefaultConfig, findMatchingProfile, normalizeConfig, resolveGestur
 import {importLegacyConfig} from '../core/importer.js';
 import {exportPortableConfig, importConfig} from '../core/portable.js';
 import {GestureSession, ReplayGuard} from '../core/input-state.js';
-import {createDefaultPanel, matchesExecutableName, normalizePanel, validPanelTarget} from '../core/panel.js';
+import {createDefaultPanel, matchesExecutableName, normalizePanel, validPanelTarget, visiblePanelRows} from '../core/panel.js';
 import {
     actionDisplayName, copyAccelerator, displayAccelerator, isTerminalIdentity,
     normalizeAccelerator, pasteAccelerator,
 } from '../core/shortcut.js';
 
 const tests = [];
+test('compact panel preserves positions and reserves an add slot at row boundaries', () => {
+    for (let count = 0; count <= 16; count++) {
+        const slots = Array.from({length: 16}, (_, i) => i < count ? {id: i} : null);
+        const before = JSON.stringify(slots);
+        assert.equal(visiblePanelRows(slots), Math.min(4, Math.floor(count / 4) + 1));
+        assert.equal(visiblePanelRows(slots, true), 4);
+        assert.equal(JSON.stringify(slots), before);
+    }
+    const sparse = Array(16).fill(null);
+    sparse[15] = {id: 15};
+    assert.equal(visiblePanelRows(sparse), 4);
+});
 function test(name, callback) {
     tests.push({name, callback});
 }
@@ -114,7 +126,7 @@ test('GNOME indicator exposes a fallback panel entry and responsive layout', () 
     assert.match(extensionSource, /PopupMenuItem\(_\('弹出快捷面板'\)\)/);
     assert.match(extensionSource, /global\.get_pointer\(\)/);
     assert.match(shellPanelSource, /_applyMonitorLayout\(area\)/);
-    assert.match(shellPanelSource, /Math\.min\(area\.width, area\.height\) \/ 900/);
+    assert.match(shellPanelSource, /Math\.min\(area\.width, area\.height\) \/ 1080/);
     assert.match(shellPanelSource, /this\._layout\.tileWidth/);
 });
 

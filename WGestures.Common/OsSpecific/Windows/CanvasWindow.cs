@@ -112,11 +112,11 @@ namespace WGestures.Common.OsSpecific.Windows
             {
                 if (value)
                 {
-                    User32.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, User32.SWP.SWP_NOMOVE | User32.SWP.SWP_NOSIZE);
+                    User32.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, User32.SWP.SWP_NOMOVE | User32.SWP.SWP_NOSIZE | User32.SWP.SWP_NOACTIVATE);
                 }
                 else
                 {
-                    User32.SetWindowPos(Handle, new IntPtr(-2), 0, 0, 0, 0, User32.SWP.SWP_NOMOVE | User32.SWP.SWP_NOSIZE);
+                    User32.SetWindowPos(Handle, new IntPtr(-2), 0, 0, 0, 0, User32.SWP.SWP_NOMOVE | User32.SWP.SWP_NOSIZE | User32.SWP.SWP_NOACTIVATE);
                 }
             }
         }

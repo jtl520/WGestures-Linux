@@ -222,8 +222,10 @@ if (-not $SourceOnly) {
 
     $version = [Diagnostics.FileVersionInfo]::GetVersionInfo(
         (Join-Path $outputDir 'CrossGestures.exe')).FileVersion
-    if ($version -ne '2.2.1.0') {
-        throw "Unexpected CrossGestures.exe version: $version"
+    $metadata = Get-Content (Join-Path $repoRoot 'WGestures.App\Properties\AssemblyInfo.cs') -Raw
+    $expectedVersion = [regex]::Match($metadata, 'AssemblyFileVersion\("([^"]+)"\)').Groups[1].Value
+    if (!$expectedVersion -or $version -ne $expectedVersion) {
+        throw "Unexpected CrossGestures.exe version: $version (expected $expectedVersion)"
     }
 
     $appExePath = Join-Path $outputDir 'CrossGestures.exe'

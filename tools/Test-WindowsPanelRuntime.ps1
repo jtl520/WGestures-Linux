@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$AppPath = "$PSScriptRoot\..\WGestures.App\bin\Debug\CrossGestures.exe",
     [string]$OutputDirectory = "$PSScriptRoot\..\build\windows-panel-runtime",
     [switch]$RequireVisibleTrail
@@ -33,6 +33,12 @@ public static class CrossGesturesPanelNative
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int capacity);
+    public static bool IsQuickPanel(IntPtr window) {
+        var title = new System.Text.StringBuilder(256);
+        GetWindowText(window, title, title.Capacity);
+        return title.ToString() == "CrossGestures 快捷启动";
+    }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out RECT rect);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
@@ -196,7 +202,7 @@ try {
     }).Count
     $panelWindow = @(Get-VisibleWindows $app.Id | Where-Object {
         $rect = Get-WindowRectangle $_
-        $rect -and $rect.Width -ge 350 -and $rect.Height -ge 300
+        $rect -and [CrossGesturesPanelNative]::IsQuickPanel($_) -and $rect.Width -ge 260 -and $rect.Height -ge 120
     } | Select-Object -First 1)
     $panelOpened = $panelWindow.Count -eq 1
     if ($panelOpened) {
@@ -228,7 +234,7 @@ try {
 
         $traceBeforeTile = $traceNow.Length
         $tileX = [int]($panelRectForGesture.Left + $panelRectForGesture.Width * 0.125)
-        $tileY = [int]($panelRectForGesture.Top + $panelRectForGesture.Height * 0.125)
+        $tileY = [int]($panelRectForGesture.Top + $panelRectForGesture.Width * 88 / 380)
         Send-AbsoluteMouseMove $tileX $tileY
         Start-Sleep -Milliseconds 50
         [CrossGesturesPanelNative]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
@@ -243,9 +249,14 @@ try {
         Send-Escape
         Start-Sleep -Milliseconds 300
     }
+    $closeWaitMs = 0
     if ($panelOpened -and [CrossGesturesPanelNative]::IsWindowVisible($panelWindow[0])) {
         Send-MiddleClick $centerX $centerY
-        Start-Sleep -Milliseconds 500
+        $closeWait = [Diagnostics.Stopwatch]::StartNew()
+        do { Start-Sleep -Milliseconds 20 } while (
+            [CrossGesturesPanelNative]::IsWindowVisible($panelWindow[0]) -and
+            $closeWait.ElapsedMilliseconds -lt 1500)
+        $closeWaitMs = $closeWait.ElapsedMilliseconds
     }
     $panelClosed = $panelOpened -and -not [CrossGesturesPanelNative]::IsWindowVisible($panelWindow[0])
 
@@ -278,8 +289,8 @@ try {
         Start-Sleep -Milliseconds 500
         $candidate = @(Get-VisibleWindows $app.Id | Where-Object {
             $rect = Get-WindowRectangle $_
-            $rect -and $rect.Contains($testX, $testY) -and
-                $rect.Width -ge 350 -and $rect.Height -ge 300
+            $rect -and [CrossGesturesPanelNative]::IsQuickPanel($_) -and $rect.Contains($testX, $testY) -and
+                $rect.Width -ge 260 -and $rect.Height -ge 120
         } | Select-Object -First 1)
         if ($candidate.Count -ne 1) {
             $monitorBoundsPassed = $false
@@ -302,6 +313,7 @@ try {
     # must still paint above it; this is exactly what failed when users
     # toggled always-on-top on their editor windows.
     $trailVisibleAboveTopmost = $false
+    $trailRecoversAfterTargetRaised = $false
     $trailDiagnostic = [ordered]@{ stage = 'start'; error = $null }
     try {
         Clear-HarnessEvents $eventLog
@@ -345,6 +357,33 @@ try {
             Start-Sleep -Milliseconds 100
         } while ($captureWait.ElapsedMilliseconds -lt 5000)
         $trailDiagnostic.captureWaitMs = $captureWait.ElapsedMilliseconds
+        # Re-raise the target during the held gesture. The canvas must regain
+        # its position without another mouse movement or synthetic canvas raise.
+        [CrossGesturesPanelNative]::SetWindowPos(([CrossGesturesPanelNative]::FindHarnessWindow($harness.Id)),
+            [IntPtr](-1), 0, 0, 0, 0, 0x0013) | Out-Null
+        Start-Sleep -Milliseconds 200
+        $recoveryWait = [Diagnostics.Stopwatch]::StartNew()
+        $recovered = $null
+        $recoveredPixels = 0
+        do {
+            if ($recovered) { $recovered.Dispose() }
+            $recovered = Capture-DesktopRectangle $probeRect
+            $recoveredPixels = 0
+            for ($py = 0; $py -lt $probeRect.Height; $py += 2) {
+                for ($px = 0; $px -lt $probeRect.Width; $px += 2) {
+                    $a = $baseline.GetPixel($px, $py)
+                    $b = $recovered.GetPixel($px, $py)
+                    if ([Math]::Abs($a.R - $b.R) + [Math]::Abs($a.G - $b.G) +
+                        [Math]::Abs($a.B - $b.B) -gt 40) { $recoveredPixels++ }
+                }
+            }
+            if ($recoveredPixels -gt 20) { break }
+            Start-Sleep -Milliseconds 50
+        } while ($recoveryWait.ElapsedMilliseconds -lt 1000)
+        $trailRecoversAfterTargetRaised = $recoveredPixels -gt 20
+        $trailDiagnostic.recoveredPixels = $recoveredPixels
+        $recovered.Save((Join-Path $OutputDirectory 'trail-after-target-raised.png'))
+        $recovered.Dispose()
         [CrossGesturesPanelNative]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
         Start-Sleep -Milliseconds 300
         $baseline.Save((Join-Path $OutputDirectory 'trail-before.png'))
@@ -388,6 +427,7 @@ try {
     $summary = [ordered]@{
         panelOpened = $panelOpened
         panelClosedBySecondMiddleClick = $panelClosed
+        panelCloseWaitMs = $closeWaitMs
         enabledMiddleDidNotLeak = $middleLeak -eq 0
         rightGestureStillWorks = $gestureStillWorks
         rightGestureWorkedWhilePanelOpen = $rightGestureWorkedWhilePanelOpen
@@ -400,11 +440,12 @@ try {
         # Headless CI records this diagnostic. Interactive desktop acceptance
         # uses -RequireVisibleTrail to require the layered trail screenshot.
         trailVisibleAboveTopmost = $trailVisibleAboveTopmost
+        trailRecoversAfterTargetRaised = $trailRecoversAfterTargetRaised
         screenshot = $screenshotPath
     }
     $summary.passed = @($summary.Keys | Where-Object {
-        $_ -ne 'screenshot' -and $_ -ne 'passed' -and $_ -ne 'panelShowLatenciesMs' -and
-        ($_ -ne 'trailVisibleAboveTopmost' -or $RequireVisibleTrail) -and -not $summary[$_]
+        $_ -ne 'screenshot' -and $_ -ne 'passed' -and $_ -ne 'panelShowLatenciesMs' -and $_ -ne 'panelCloseWaitMs' -and
+        ($_ -notin @('trailVisibleAboveTopmost', 'trailRecoversAfterTargetRaised') -or $RequireVisibleTrail) -and -not $summary[$_]
     }).Count -eq 0
     $summary | ConvertTo-Json | Set-Content -LiteralPath $summaryPath -Encoding UTF8
     $summary | ConvertTo-Json

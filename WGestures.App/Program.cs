@@ -363,7 +363,7 @@ namespace WGestures.App
             gestureParser = new GestureParser(pathTracker, intentFinder);
 
             gestureView = new CanvasWindowGestureView(gestureParser);
-            quickPanel = new QuickPanelForm();
+            quickPanel = new QuickPanelForm(() => config.Get(ConfigKeys.PanelSkin, "system"));
 
             componentsToDispose.Add(gestureParser);
             componentsToDispose.Add(gestureView);
@@ -682,6 +682,7 @@ namespace WGestures.App
             using (settingsFormController = new SettingsFormController(config, gestureParser,
                 (Win32MousePathTracker2)gestureParser.PathTracker, intentStore, gestureView, hotkeyMgr))
             {
+                settingsFormController.PanelAppearanceChanged += quickPanel.RefreshAppearance;
                 //进程如果优先为Hight，设置窗口上执行手势会响应非常迟钝（原因不明）
                //using (var proc = Process.GetCurrentProcess()) proc.PriorityClass = ProcessPriorityClass.Normal;
                 settingsFormController.ShowDialog();

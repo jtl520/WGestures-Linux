@@ -83,8 +83,8 @@ def _mapped_root_windows(root):
         try:
             attributes = child.get_attributes()
             geometry = child.get_geometry()
-            if attributes.map_state == X.IsViewable and geometry.width >= 300 and \
-                    geometry.height >= 250:
+            if attributes.map_state == X.IsViewable and geometry.width >= 260 and \
+                    geometry.height >= 120:
                 result.add(int(child.id))
         except Exception:
             pass
@@ -124,10 +124,16 @@ def _panel_tile_center(window, root, column, row=0):
     translated = root.translate_coords(window, 0, 0)
     left = getattr(translated, "dst_x", getattr(translated, "x", 0))
     top = getattr(translated, "dst_y", getattr(translated, "y", 0))
-    # QuickPanel has four equal columns and rows. Keeping the calculation
-    # proportional makes the probe independent from GTK theme padding.
-    return (int(left + geometry.width * (column + 0.5) / 4.0),
-            int(top + geometry.height * (row + 0.5) / 4.0))
+    # Compact panel keeps four columns; the header/footer are outside the grid.
+    # Derive scaled targets from the test display and aim well inside each tile.
+    screen = root.get_geometry()
+    scale = max(0.85, min(1.25, min(screen.width, screen.height) / 1080.0))
+    tile = round(84 * scale)
+    gap = max(3, round(4 * scale))
+    border = max(8, round(10 * scale))
+    grid_left = (geometry.width - 4 * tile - 3 * gap) / 2
+    return (int(left + grid_left + column * (tile + gap) + tile / 2),
+            int(top + border + 47 + row * (tile + gap) + tile / 2))
 
 
 def _client_message_values(event):
@@ -335,7 +341,28 @@ def main():
     _wait_for(lambda: not _window_is_viewable(panel_window),
               "second middle click did not close the quick panel")
 
-    # A plain left click outside the override-redirect panel must close it,
+    # Test the panel's own Escape path, independently of gesture cancellation
+    # and the editor dialog. The key must not reach the previously focused app.
+    for _escape_cycle in range(3):
+        _activate_window(connection, window, root)
+        _move(connection, x, y)
+        time.sleep(0.15)
+        before_panel = _mapped_root_windows(root)
+        _click(connection, 2)
+        _wait_for(panel_opened, "middle click did not reopen the panel for Escape")
+        escape_panel = panel_holder["window"]
+        time.sleep(0.15)
+        _clear(log_path)
+        escape_key = connection.keysym_to_keycode(0xFF1B)
+        xtest.fake_input(connection, X.KeyPress, escape_key)
+        xtest.fake_input(connection, X.KeyRelease, escape_key)
+        connection.sync()
+        _wait_for(lambda: not _window_is_viewable(escape_panel),
+                  "Escape did not close the quick panel")
+        if any(item.get("key") == "Escape" for item in _read_events(log_path)):
+            raise AssertionError("panel Escape leaked to the previously focused app")
+
+    # A plain left click outside the panel must close it,
     # even when Xfwm does not emit focus-out, and the original click must still
     # reach the harness window underneath.
     _activate_window(connection, window, root)
@@ -498,9 +525,7 @@ def main():
     _xdnd_drop_file(connection, root, drop_panel["window"],
                     tile_x, tile_y, dropped_path)
     time.sleep(0.5)
-    # The X11 GTK panel closes on focus loss or a second middle click; plain
-    # outside clicks are not reliable for an override-redirect popup, so use
-    # the deterministic middle-click toggle.
+    # Exercise the middle-click toggle after the drag-and-drop operation.
     _move(connection, x, y)
     _click(connection, 2)
     _wait_for(lambda: not _window_is_viewable(drop_panel["window"]),
@@ -859,6 +884,7 @@ def main():
         "validGestureNoClickLeak": True,
         "invalidGestureNoClickLeak": True,
         "escapeCancellationNoClickLeak": True,
+        "panelEscapeClosedWithoutKeyLeak": True,
         "stressEvents": 1000,
         "queueRecoveredAfterStress": True,
         "shortcutAction": True,

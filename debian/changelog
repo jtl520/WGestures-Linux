@@ -1,3 +1,23 @@
+wgestures (2.2.3) noble; urgency=medium
+
+  * Bundle six quick-panel skins using a shared cross-platform palette catalogue.
+  * Add a skin picker to the shared settings UI; preserve follow-system defaults.
+  * Restyle open panels immediately without changing focus, shortcuts or expansion.
+  * Verify live skin changes, validation, persistence and native panel rendering.
+
+ -- CrossGestures Contributors <Ying@YingDev.com>  Mon, 30 Nov 2026 17:25:00 +0800
+
+wgestures (2.2.2) noble; urgency=medium
+
+  * Restyle the native Linux and Windows panels as compact floating launchers.
+  * Collapse trailing empty rows without changing stored slot positions.
+  * Add full-grid expansion, light/dark styling and click-to-add actions.
+  * Cover layout boundaries, screen edges, scaling and repeated open/close cycles.
+  * Keep the Windows gesture trail above topmost targets without taking focus.
+  * Give the GTK panel keyboard focus so Escape closes it without leaking keys.
+
+ -- CrossGestures Contributors <Ying@YingDev.com>  Mon, 30 Nov 2026 16:00:00 +0800
+
 wgestures (2.2.1) noble; urgency=medium
 
   * Unify application, launcher, settings and tray icons across Linux and Windows.

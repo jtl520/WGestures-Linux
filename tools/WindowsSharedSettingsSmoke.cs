@@ -63,6 +63,20 @@ internal static class WindowsSharedSettingsSmoke
         try
         {
             Check(((JArray)Snapshot()["profiles"][0]["gestures"]).Count == 4, "Default gestures missing");
+            Check((string)Snapshot()["settings"]["panel-skin"] == "system", "Old preferences must follow the system");
+            Check(((JArray)Snapshot()["capabilities"]["panelSkins"]).Count == 7, "Skin choices missing");
+            var skinNotifications = 0;
+            controllerType.GetEvent("PanelAppearanceChanged").AddEventHandler(controller, new Action(() => skinNotifications++));
+            foreach (var skin in new[] { "frost", "graphite", "navy", "cream", "celadon", "violet", "system" })
+            {
+                Change("setting", new JObject { { "key", "panel-skin" }, { "value", skin } });
+                Check(new PlistConfig(configPath).Get<string>("PanelSkin") == skin, "Skin preference was not persisted");
+            }
+            Check(skinNotifications == 7, "Skin updates did not notify the native panel immediately");
+            bool badSkin = false;
+            try { Change("setting", new JObject { { "key", "panel-skin" }, { "value", "missing" } }); }
+            catch (ArgumentException) { badSkin = true; }
+            Check(badSkin && (string)Snapshot()["settings"]["panel-skin"] == "system", "Unknown skin changed preferences");
             Change("setting", new JObject { { "key", "path-width" }, { "value", 6.5 } });
             Check(view.PathWidth == 6.5f, "Trail width did not reach native renderer");
             Check(new PlistConfig(configPath).Get<double>("GesturePathWidth") == 6.5, "Fractional trail width was not persisted");
@@ -93,7 +107,7 @@ internal static class WindowsSharedSettingsSmoke
             Change("importApply", new JObject { { "token", preview["token"] } });
             Check(((JArray)Snapshot()["profiles"][0]["gestures"]).Count == 4, "Import did not deduplicate gestures");
             Check(new JsonGestureIntentStore(gesturesPath, "3").GlobalApp.GestureIntents.Count == 4, "Saved configuration cannot be reopened");
-            Console.WriteLine("Windows settings adapter: 10 checks passed.");
+            Console.WriteLine("Windows settings adapter and skin persistence checks passed.");
             var field = form.GetType().GetField("web", BindingFlags.NonPublic | BindingFlags.Instance);
             Check(field != null, "Shared settings host unavailable (WebView2 runtime required)");
             var web = (WebView2)field.GetValue(form);
@@ -125,6 +139,10 @@ internal static class WindowsSharedSettingsSmoke
             Check(await web.CoreWebView2.ExecuteScriptAsync("Array.from(document.fonts).some(f=>f.family.includes('CrossGestures UI') && f.status==='loaded')") == "true", "Bundled UI font did not load");
             Check(await web.CoreWebView2.ExecuteScriptAsync("(()=>{const icon=document.querySelector('img.brand-icon');return !!icon && icon.complete && icon.naturalWidth>0;})()") == "true", "Shared application icon did not load");
             await Capture(web, "windows-general.png");
+            Check(await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('select[aria-label=面板皮肤]').options.length") == "7", "Skin picker did not render");
+            await web.CoreWebView2.ExecuteScriptAsync("(()=>{const s=document.querySelector('select[aria-label=面板皮肤]');s.value='violet';s.dispatchEvent(new Event('change'));})()");
+            for (int i = 0; i < 100 && await web.CoreWebView2.ExecuteScriptAsync("!busy && state.settings['panel-skin']==='violet'") != "true"; i++) await Task.Delay(50);
+            Check((string)Snapshot()["settings"]["panel-skin"] == "violet", "Skin picker did not reach native settings");
             await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('[data-page=gestures]').click()");
             await Task.Delay(250);
             Check(await web.CoreWebView2.ExecuteScriptAsync("document.querySelectorAll('.gesture-item').length") == "4", "Shared gesture list did not render");
@@ -150,7 +168,7 @@ internal static class WindowsSharedSettingsSmoke
             await Task.Delay(200); await Capture(web, "windows-edit-gesture.png");
             await web.CoreWebView2.ExecuteScriptAsync("closeDialog();document.querySelector('[data-page=general]').click()");
             form.ClientSize = new Size(660, 600); await Task.Delay(300); await Capture(web, "windows-narrow.png");
-            File.WriteAllText(Path.Combine(output, "result.json"), "{\"adapterChecks\":10,\"uiChecks\":6,\"brandingResources\":6,\"ok\":true}");
+            File.WriteAllText(Path.Combine(output, "result.json"), "{\"adapterChecks\":21,\"uiChecks\":8,\"brandingResources\":6,\"skinPersistence\":true,\"skinNotification\":true,\"ok\":true}");
             Console.WriteLine("Windows WebView2: rendering, create, delete and dialog checks passed."); result = 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); }

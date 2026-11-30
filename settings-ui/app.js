@@ -53,9 +53,13 @@ const settingGroups = [
         ['autostart-enabled', '登录后自动启动', 'switch'], ['minimize-to-tray', '最小化到托盘', 'switch', '关闭设置窗口后，手势仍在后台运行。'],
     ]],
     ['触发与识别', [
-        ['trigger-buttons', '手势触发按钮', 'buttons'], ['middle-panel-enabled', '中键快捷面板', 'switch', '短按中键打开 4 × 4 快捷面板。'],
+        ['trigger-buttons', '手势触发按钮', 'buttons'],
         ['direction-mode', '方向模式', 'mode'], ['start-threshold', '起始移动阈值', 'number', '', 2, 100, 1, 'px'],
         ['segment-threshold', '方向采样距离', 'number', '', 2, 200, 1, 'px'],
+    ]],
+    ['中键快捷面板', [
+        ['middle-panel-enabled', '启用面板', 'switch'],
+        ['panel-skin', '面板皮肤', 'skin'],
     ]],
     ['轨迹外观', [
         ['path-color', '轨迹颜色', 'color'], ['invalid-path-color', '无效轨迹颜色', 'color'],
@@ -134,6 +138,10 @@ function settingRow(spec) {
             input.addEventListener('change', () => change(Array.from(control.querySelectorAll('input:checked')).map(n => n.value), input));
             control.appendChild(el('label', {}, [input, el('span', {text: buttons[name]})]));
         });
+    } else if (type === 'skin') {
+        control = select(state.capabilities.panelSkins.map(skin => [skin.id, skin.name]), value);
+        control.setAttribute('aria-label', label);
+        control.addEventListener('change', () => change(control.value, control));
     } else if (type === 'mode') {
         control = select([['4', '四方向'], ['8', '八方向']], String(value));
         control.addEventListener('change', () => change(Number(control.value), control));

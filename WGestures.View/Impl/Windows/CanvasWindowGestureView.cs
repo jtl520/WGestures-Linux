@@ -112,7 +112,6 @@ namespace WGestures.View.Impl.Windows
         bool _labelChanged;
         GraphicsPath _labelPath = new GraphicsPath();
         Font _labelFont = new Font("微软雅黑", 32);
-        System.Windows.Forms.Timer _topMostKeepAlive;
 
         bool _isCurrentRecognized;
         bool _recognizeStateChanged;
@@ -131,7 +130,7 @@ namespace WGestures.View.Impl.Windows
             var waitCanvasWindow = new AutoResetEvent(false);
             new Thread(() =>
             {
-                _canvasWindow = new CanvasWindow()
+                var canvas = _canvasWindow = new CanvasWindow()
                 {
                     //最初的时候放在屏幕以外。
                     //注意不能设置 IgnoreInput（WS_EX_TRANSPARENT）：同在
@@ -142,8 +141,20 @@ namespace WGestures.View.Impl.Windows
                     NoActivate = true,
                     TopMost = true
                 };
-                waitCanvasWindow.Set();
-                _canvasWindow.ShowDialog();
+                // A WinForms timer needs the message loop on the thread that
+                // starts it. The parser thread only drains its own event queue.
+                // Keep the native canvas above newly activated topmost targets
+                // from the canvas thread, and dispose the timer with that loop.
+                using (var keepAboveTarget = new System.Windows.Forms.Timer { Interval = 100 })
+                {
+                    keepAboveTarget.Tick += delegate
+                    {
+                        if (!IsDisposed && _pointCount > 0 && canvas.Visible) canvas.TopMost = true;
+                    };
+                    keepAboveTarget.Start();
+                    waitCanvasWindow.Set();
+                    canvas.ShowDialog();
+                }
             }, maxStackSize: 1) { Name = "CanvasWindow" }.Start();
 
             waitCanvasWindow.WaitOne();
@@ -460,28 +471,9 @@ namespace WGestures.View.Impl.Windows
                 " applied=" + _canvasWindow.Bounds +
                 " visible=" + _canvasWindow.Visible);
 
-            // 重复赋值 TopMost=true 不会重新抬升 Z 序：用户把目标窗口置顶
-            // （如 Codex）之后，该窗口会排到画布之上，轨迹看起来"失效"。
-            // 先落再抬强制送回最顶层；可见期间还有定时器持续重申置顶，
-            // 压制任何会反复自抬 z 序的窗口。
-            _canvasWindow.TopMost = false;
-            _canvasWindow.TopMost = true;
             _canvasWindow.Visible = true;
-            if (_topMostKeepAlive == null)
-            {
-                _topMostKeepAlive = new System.Windows.Forms.Timer { Interval = 150 };
-                _topMostKeepAlive.Tick += delegate
-                {
-                    if (_canvasWindow == null || !_canvasWindow.Visible)
-                    {
-                        _topMostKeepAlive.Stop();
-                        return;
-                    }
-                    _canvasWindow.TopMost = false;
-                    _canvasWindow.TopMost = true;
-                };
-            }
-            _topMostKeepAlive.Start();
+            // CanvasWindow.TopMost calls SetWindowPos on every assignment.
+            _canvasWindow.TopMost = true;
 
             if (ShowPath)
             {
@@ -659,7 +651,6 @@ namespace WGestures.View.Impl.Windows
 
         private void StopFadeout()
         {
-            if (_topMostKeepAlive != null) _topMostKeepAlive.Stop();
             lock (_viewSync)
             {
                 if (IsDisposed || _fadeOuTimer == null) return;

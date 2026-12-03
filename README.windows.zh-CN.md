@@ -1,8 +1,9 @@
 # CrossGestures Windows 安装与开发说明
 
 本仓库重新启用了原版 Windows C# 后端，并与 Ubuntu、Kali 等 Linux 后端并行维护。
-Windows 与 Linux 使用各自原生的输入后端。2.2.0 在 Windows 10/11 和 Ubuntu 上
-共用主设置界面；平台专有高级设置保留原生编辑器。Windows 版本不要求 WSL。
+Windows 与 Linux 使用各自原生的输入后端，并共用 `settings-ui` 中的同一套设置页面。
+Windows 版本不要求 WSL。安装包内置 WebView2 离线运行库，缺少时自动安装，
+不会因断网或运行库安装失败退回另一套旧设置界面。
 
 ## 支持范围
 
@@ -10,13 +11,10 @@ Windows 与 Linux 使用各自原生的输入后端。2.2.0 在 Windows 10/11 �
 | --- | --- | --- |
 | Windows 11 x64 | 主要目标 | 优先修复和发布；使用 64 位安全的低级鼠标/键盘钩子 |
 | Windows 10 x86/x64 | 主要目标 | 与 Windows 11 使用同一 Win32 后端 |
-| Windows 8.1 | 兼容目标 | 需要先安装 .NET Framework 4.8 |
-| Windows 7 SP1 | 兼容目标 | 需要 .NET Framework 4.8；系统本身已停止安全支持 |
-| Windows 8.0 | 不支持 | .NET Framework 4.8 不支持 Windows 8.0，请升级到 8.1 或更高版本 |
+| Windows 7 / 8 / 8.1 | 当前安装包不支持 | 当前捆绑的 WebView2 运行库要求 Windows 10 或更高版本 |
 
-“兼容目标”表示工程和安装器保留相应系统版本，但 GitHub Actions 没有 Windows
-7/8.1 Runner。正式发布前仍应在对应虚拟机中完成下面的手工验收，不能只凭编译
-成功宣称实机兼容。
+原生输入后端保留能力检测与兼容分支，但不能据此宣称包含当前 WebView2 的安装包
+支持旧系统。每个发布目标仍需执行下方实机验收。
 
 ## 安装
 
@@ -25,6 +23,10 @@ Windows 与 Linux 使用各自原生的输入后端。2.2.0 在 Windows 10/11 �
 ```text
 CrossGestures-2.2.3.0-Windows-Setup.exe
 ```
+
+通用安装包包含 x86 和 x64 WebView2 运行库，并按当前系统选择。文件名含 `-x64-`
+的包只支持 64 位 Windows，只包含 x64 运行库。安装时不需要联网下载 WebView2；
+若其安装失败，安装器会报告错误并停止，不会安装缺少完整设置界面的程序。
 
 双击安装并同意一次 Windows UAC 提示。安装器会安装到：
 
@@ -66,7 +68,8 @@ Stop-Process -Name CrossGestures -Force -ErrorAction SilentlyContinue
 ## 中键紧凑快捷面板
 
 在设置的“常规”页勾选“中键面板”后，短按并释放中键会在鼠标附近显示
-四列紧凑面板，末尾空行自动收起，最多保留 16 个位置。点击“展开”可显示全部位置。空格点击或右键直接显示“启动软件、打开文件、打开文件夹、打开网址”，已有
+四列紧凑面板，末尾空行自动收起，每页保留 16 个位置。点击“展开”可显示当前页全部位置，每次打开按“默认状态”设置折叠或展开。
+底部左右按钮或滚轮翻页，“＋”新增空白页，删除页按钮确认删除当前页（最后一页不可删除）；重新打开和重启后记住当前页。空格点击或右键直接显示“启动软件、打开文件、打开文件夹、打开网址”，已有
 格子右键可编辑或删除；支持启动 EXE/Windows 快捷方式、用默认程序打开文件、
 用资源管理器打开文件夹，以及打开 HTTP/HTTPS
 网址。再次中键、Esc、点击面板外或执行格子都会关闭面板。
@@ -92,7 +95,7 @@ Stop-Process -Name CrossGestures -Force -ErrorAction SilentlyContinue
 禁用”生效时，中键仍是目标程序的一次普通原生点击。右键和 X1/X2 手势不变。
 
 面板配置独立保存在当前版本用户目录的 `panel-v1.json`，采用原子替换并保留最近
-有效的 `.bak`。它不会写入 `.cgestures`，卸载程序也默认保留该文件。
+有效的 `.bak`。多页使用 schemaVersion 2，旧单页自动迁移到第 1 页，文件名保持不变。它不会写入 `.cgestures`，卸载程序也默认保留该文件。
 
 ## 与 Linux 互传手势
 
@@ -133,8 +136,20 @@ Desktop ID、Windows 文件路径和修饰/滚轮手势会在兼容性报告中�
 2. 获取缺失的 .NET Framework 4.8 引用程序集；
 3. 编译 `CrossGestures.exe`；
 4. 执行 Windows 构建完整性检查；
-5. 使用固定版本 Inno Setup 6.4.3 生成 `.exe` 安装程序；
-6. 输出安装器路径和 SHA-256。
+5. 获取并校验微软签名的 WebView2 x86/x64 完整离线安装程序；
+6. 使用固定版本 Inno Setup 6.4.3 将运行库与程序打入同一个 `.exe`；
+7. 输出安装器路径和 SHA-256。
+
+构建阶段需要下载依赖，生成的安装包部署时不下载 WebView2。运行库缓存位于
+`build\tools\webview2`。已有离线文件时可指定路径；仅生成 x64 包时可运行：
+
+```powershell
+./tools/build-windows.ps1 -TargetArchitecture x64 `
+    -WebView2X64Installer C:\Packages\MicrosoftEdgeWebView2RuntimeInstallerX64.exe
+```
+
+通用包还可通过 `-WebView2X86Installer` 指定 x86 离线安装程序。脚本会拒绝
+联网引导安装器及微软签名校验失败的文件。
 
 产物位于：
 
@@ -169,4 +184,22 @@ CI 仅记录这项诊断结果。截图与 JSON 结果保存在 `build/` 对应�
 7. 100%、150%、200% DPI 以及多显示器下轨迹位置可接受；
 8. 普通应用、浏览器、文件管理器和终端内没有按键粘连；
 9. x64 系统同时验证 64 位和 32 位目标应用；
-10. SmartScreen、杀毒软件和签名状态符合发布预期。
+10. SmartScreen、杀毒软件和签名状态符合发布预期；
+11. 断网且未安装 WebView2 的 Windows 10 虚拟机可以完成安装，设置页与 Linux
+    使用相同导航和布局，并能保存皮肤、缩放与默认展开状态；
+12. WebView2 安装失败时安装器停止并给出错误，应用不回退到旧设置窗口。
+
+## 能力检测
+
+启动时检测鼠标/键盘钩子、SendInput 和窗口控制 API，不按 Windows 版本号分支。
+拖放优先使用窗口消息过滤接口，缺失时回退进程消息过滤接口；DPI 等可选接口不阻止启动。
+设置页依赖 WebView2，安装器先检查系统运行库，缺少时使用随包携带的离线文件安装；
+失败会阻止安装。应用启动失败时保留修复提示，不使用另一套旧设置。
+.NET Framework 4.8 的运行前提仍保留。检测 API 存在不等于已验证输入权限或安全桌面。
+
+```powershell
+Start-Process .\CrossGestures.exe -ArgumentList '--diagnose', '--output=C:\Temp\capabilities.json' -Wait
+```
+
+`tools/Test-WindowsCapabilities.ps1` 覆盖接口缺失与回退，并在 Windows CI 中运行原生探测；
+原有鼠标/面板实机测试继续保留。Linux 本机不能替代 Windows 实机验证。

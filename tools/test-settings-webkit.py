@@ -61,8 +61,9 @@ def snapshot(name, callback):
 
 script = r"""
 (async () => {
- const wait = async predicate => { for(let i=0;i<150;i++){if(predicate()) return;await new Promise(r=>setTimeout(r,40));} throw new Error('UI timeout'); };
- const check = (value, message) => { if(!value) throw new Error(message); };
+ const wait = async (predicate, attempts=150) => { for(let i=0;i<attempts;i++){if(predicate()) return;await new Promise(r=>setTimeout(r,40));} throw new Error('UI timeout'); };
+ let checks = 0;
+ const check = (value, message) => { checks++; if(!value) throw new Error(message); };
  try {
   check(Array.from(document.fonts).some(f=>f.family.includes('CrossGestures UI') && f.status==='loaded'),'Bundled UI font did not load');
   document.querySelector('[data-page="gestures"]').click();
@@ -90,16 +91,60 @@ script = r"""
   check(state.profiles.length===2,'Application was not saved');
   await mutate('profileDelete',{id:state.profiles[1].id});
   document.querySelector('[data-page="general"]').click();
+  const expansion=document.querySelector('select[aria-label="默认状态"]');
+  check(expansion && expansion.options.length===2,'Panel default state picker missing');
+  check(expansion.value==='false','Panel should default to collapsed');
+  for(const value of [true,false,true]) {
+    expansion.value=String(value);expansion.dispatchEvent(new Event('change'));
+    await wait(()=>!busy);
+    check(state.settings['panel-default-expanded']===value,'Panel default state was not saved');
+    check((await rpc('snapshot')).settings['panel-default-expanded']===value,'Native panel default state differs');
+  }
+  document.querySelector('[data-page="gestures"]').click();
+  document.querySelector('[data-page="general"]').click();
+  check(document.querySelector('select[aria-label="默认状态"]').value==='true','Panel default state lost on reload');
   const skin=document.querySelector('select[aria-label="面板皮肤"]');
   check(skin && skin.options.length===7,'Skin picker missing');
   for(const name of ['frost','graphite','navy','cream','celadon','violet','system']) {
     skin.value=name;skin.dispatchEvent(new Event('change'));
     await wait(()=>!busy);check(state.settings['panel-skin']===name,'Skin was not applied');
   }
+  const scaleField=()=>document.querySelector('input[type="number"][aria-label="面板缩放"]');
+  const scaleSlider=()=>document.querySelector('input[type="range"][aria-label="面板缩放滑块"]');
+  check(scaleField() && scaleSlider(),'Panel scale controls missing');
+  check(scaleField().value==='100' && scaleSlider().value==='100','Panel scale default changed');
+  const nativeRpc=rpc;let scaleRequests=0;
+  rpc=(method,params={})=>{if(method==='setting' && params.key==='panel-scale')scaleRequests++;return nativeRpc(method,params);};
+  for(const value of [75,80,100]) {
+    scaleField().value=String(value);scaleField().dispatchEvent(new Event('change'));
+    await wait(()=>!busy);
+    check(state.settings['panel-scale']===value && scaleSlider().value===String(value),'Panel scale integer was not saved: '+value);
+    check((await rpc('snapshot')).settings['panel-scale']===value,'Native panel scale differs');
+  }
+  const beforeInvalid=scaleRequests;
+  for(const value of ['', '49', '201', '75.5']) {
+    scaleField().value=value;scaleField().dispatchEvent(new Event('change'));
+    await new Promise(r=>setTimeout(r,30));
+    check(!scaleField().checkValidity(),'Invalid scale unexpectedly passed HTML validation');
+    check(scaleRequests===beforeInvalid && state.settings['panel-scale']===100,'Invalid scale was submitted: '+value);
+  }
+  scaleSlider().value='80';scaleSlider().dispatchEvent(new Event('input'));
+  check(scaleField().value==='80' && state.settings['panel-scale']===100 && scaleRequests===beforeInvalid,'Slider preview unexpectedly saved');
+  scaleSlider().dispatchEvent(new Event('change'));await wait(()=>!busy);
+  check(state.settings['panel-scale']===80,'Slider value was not saved');
+  // Use the actual native conflict response to verify the normal failure path.
+  state.revision='stale-scale-test';scaleField().value='75';scaleField().dispatchEvent(new Event('change'));
+  await wait(()=>!busy && document.querySelector('#save-status').textContent==='未保存');
+  check(!document.querySelector('#toast').hidden && document.querySelector('#toast').textContent.length>0,'Save failure feedback disappeared');
+  check(state.settings['panel-scale']===80 && scaleField().value==='80' && scaleSlider().value==='80','Failed scale save did not restore native value');
+  scaleField().value='100';scaleField().dispatchEvent(new Event('change'));await wait(()=>!busy);
+  check(state.settings['panel-scale']===100,'Panel scale was not restored');
+  rpc=nativeRpc;
   const width=document.querySelector('input[aria-label="轨迹宽度"]');width.value='6.5';width.dispatchEvent(new Event('change'));
   await wait(()=>!busy);check(state.settings['path-width']===6.5,'Setting was not saved');
   await mutate('setting',{key:'path-width',value:4});
-  window.__smoke={done:true,ok:true,checks:17};
+  await wait(()=>document.querySelector('#toast').hidden,180);
+  window.__smoke={done:true,ok:true,checks};
  } catch(error) {window.__smoke={done:true,ok:false,error:error.stack};}
 })();
 'started';
@@ -119,7 +164,8 @@ def poll():
             if not status.get("ok"):
                 Gtk.main_quit()
                 return
-            evaluate("document.querySelector('[data-page=gestures]').click(); 'ok'", lambda _v: GLib.timeout_add(200, capture_gestures))
+            evaluate("document.querySelector('.scale-control').scrollIntoView({block:'center'}); 'ok'",
+                     lambda _v: GLib.timeout_add(200, capture_scale))
     evaluate("JSON.stringify(window.__smoke || {ready: typeof state !== 'undefined' && !!state && document.fonts.status==='loaded'})", result)
     return stage[0] < 2
 
@@ -128,6 +174,14 @@ def capture_gestures():
     def captured():
         evaluate("editGesture(state.profiles[0].gestures[0]); 'ok'", lambda _v: GLib.timeout_add(200, capture_dialog))
     snapshot("ubuntu-gestures.png", captured)
+    return False
+
+
+def capture_scale():
+    def captured():
+        evaluate("document.querySelector('[data-page=gestures]').click(); 'ok'",
+                 lambda _v: GLib.timeout_add(200, capture_gestures))
+    snapshot("ubuntu-panel-scale.png", captured)
     return False
 
 
@@ -141,10 +195,24 @@ def capture_dialog():
 
 
 def capture_narrow():
-    def captured():
-        exit_status[0] = 0
-        Gtk.main_quit()
-    snapshot("ubuntu-narrow.png", captured)
+    def checked(value):
+        result = json.loads(value)
+        (output / "webkit-narrow-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
+        if not result["ok"]:
+            print("Narrow scale control overflow:", value, flush=True)
+            Gtk.main_quit()
+            return
+        def captured():
+            exit_status[0] = 0
+            Gtk.main_quit()
+        snapshot("ubuntu-narrow.png", captured)
+    evaluate("""JSON.stringify((()=>{
+      const control=document.querySelector('.scale-control');
+      control.scrollIntoView({block:'center'});
+      const rect=control.getBoundingClientRect();
+      return {ok:rect.left>=0 && rect.right<=innerWidth && document.documentElement.scrollWidth<=innerWidth,
+        viewport:innerWidth,left:rect.left,right:rect.right,value:control.querySelector('input[type=number]').value};
+    })())""", checked)
     return False
 
 

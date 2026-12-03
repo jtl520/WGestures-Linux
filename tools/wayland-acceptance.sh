@@ -49,7 +49,8 @@ if ! grep -Fxq 'wgestures@yingdev.com' "$output_dir/extensions.txt"; then
     echo 'The system extension is not discovered; log out and back in once.' >&2
     exit 20
 fi
-gnome-extensions enable 'wgestures@yingdev.com'
+wgestures --enable
+wgestures --diagnose --json >"$output_dir/diagnostics.json"
 gnome-extensions info 'wgestures@yingdev.com' >"$output_dir/extension-info.txt"
 gnome-extensions list --enabled >"$output_dir/extensions-enabled.txt"
 gsettings list-recursively org.gnome.shell.extensions.wgestures \
@@ -72,9 +73,9 @@ with open(os.path.join(directory, "gnome-shell-version.txt"), "r") as stream:
 with open(os.path.join(directory, "extensions-enabled.txt"), "r") as stream:
     enabled_extensions = set(line.strip() for line in stream if line.strip())
 static_gates = {
-    "gnomeShell46": bool(re.search(r"\b46(?:\.|\b)", version)),
+    "deviceInputReady": bool((diagnostics.get("evdev", {}).get("daemon") or {}).get("inputReady")),
     "waylandSession": diagnostics.get("sessionType") == "wayland",
-    "selectedGnomeBackend": diagnostics.get("backend") == "gnome46-wayland",
+    "selectedDeviceBackend": diagnostics.get("backend") == "evdev",
     "extensionEnabled": "wgestures@yingdev.com" in enabled_extensions,
     "configurationValid": diagnostics.get("configuration", {}).get("status") in ("primary", "defaults"),
 }

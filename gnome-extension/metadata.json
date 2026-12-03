@@ -1,9 +1,17 @@
 {
   "uuid": "wgestures@yingdev.com",
   "name": "CrossGestures",
-  "description": "Global mouse gestures for Ubuntu 24.04 GNOME Wayland",
-  "shell-version": ["46"],
+  "description": "Global mouse gestures using runtime input capabilities",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50"
+  ],
   "settings-schema": "org.gnome.shell.extensions.wgestures",
   "gettext-domain": "wgestures",
-  "url": "https://github.com/jtl520/WGestures-Linux"
+  "url": "https://github.com/jtl520/WGestures-Linux",
+  "x-crossgestures-capability-probe": true
 }

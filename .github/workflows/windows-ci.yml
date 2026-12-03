@@ -45,6 +45,14 @@ jobs:
         shell: pwsh
         run: ./tools/Test-WindowsBuild.ps1
 
+      - name: Test API capability detection
+        shell: pwsh
+        run: ./tools/Test-WindowsCapabilities.ps1
+
+      - name: Test configuration recovery and input regressions
+        shell: pwsh
+        run: ./tools/Test-WindowsRegressions.ps1
+
       - name: Test shared settings and native bridge
         shell: pwsh
         run: |

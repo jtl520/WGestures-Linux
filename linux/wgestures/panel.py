@@ -3,8 +3,11 @@ from __future__ import unicode_literals
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import tempfile
+import uuid
 
 try:
     from urllib.parse import urlparse
@@ -13,10 +16,11 @@ except ImportError:  # pragma: no cover - Python 2 compatibility is not required
     from urlparse import urlparse
     from urllib import url2pathname
 
-from .storage import config_directory
+from .config import UnsupportedConfigVersion
+from .storage import config_directory, preserve_invalid_config
 
 
-PANEL_SCHEMA_VERSION = 1
+PANEL_SCHEMA_VERSION = 2
 PANEL_SLOT_COUNT = 16
 PANEL_ITEM_TYPES = ("application", "file", "folder", "url")
 
@@ -31,8 +35,67 @@ def visible_panel_rows(slots, expanded=False):
 
 
 def create_default_panel():
-    return {"schemaVersion": PANEL_SCHEMA_VERSION,
+    return {"schemaVersion": PANEL_SCHEMA_VERSION, "activePageId": "page-1",
+            "pages": [{"id": "page-1", "name": "第 1 页",
+                       "slots": [None for _index in range(PANEL_SLOT_COUNT)]}]}
+
+
+def panel_page(config, page_id=None):
+    """Resolve a page; an explicitly requested deleted page must never fall back."""
+    identity = config.get("activePageId") if page_id is None else page_id
+    for page in config["pages"]:
+        if page["id"] == identity:
+            return page
+    if page_id is not None:
+        raise ValueError("该面板页面已不存在，请重新打开面板。")
+    return config["pages"][0]
+
+
+def panel_slots(config, page_id=None):
+    return panel_page(config, page_id)["slots"]
+
+
+def select_panel_page(config, page_id):
+    page = panel_page(config, page_id)
+    config["activePageId"] = page["id"]
+    return page
+
+
+def add_panel_page(config):
+    names = {page["name"] for page in config["pages"]}
+    number = 1
+    while "第 {0} 页".format(number) in names:
+        number += 1
+    page = {"id": "page-" + uuid.uuid4().hex,
+            "name": "第 {0} 页".format(number),
             "slots": [None for _index in range(PANEL_SLOT_COUNT)]}
+    config["pages"].append(page)
+    select_panel_page(config, page["id"])
+    return page
+
+
+def remove_panel_page(config, page_id):
+    page = panel_page(config, page_id)
+    if len(config["pages"]) == 1:
+        raise ValueError("至少保留一页面板。")
+    index = config["pages"].index(page)
+    config["pages"].remove(page)
+    if config.get("activePageId") == page_id:
+        config["activePageId"] = config["pages"][max(0, index - 1)]["id"]
+    return page
+
+
+def _unique_panel_id(value, base, seen, reserved):
+    if value and value not in seen:
+        result = value
+    else:
+        result = base
+        suffix = 2
+        while result in seen or result in reserved:
+            result = "{0}-{1}".format(base, suffix)
+            suffix += 1
+    seen.add(result)
+    return result
 
 
 def _valid_target(item_type, target):
@@ -52,15 +115,43 @@ def _valid_target(item_type, target):
 
 
 def normalize_panel(raw):
-    if not isinstance(raw, dict) or raw.get("schemaVersion") != PANEL_SCHEMA_VERSION:
-        raise ValueError("Unsupported panel configuration schema: {0}".format(
-            raw.get("schemaVersion") if isinstance(raw, dict) else None))
-    raw_slots = raw.get("slots")
-    if not isinstance(raw_slots, list):
-        raise ValueError("Panel slots must be an array")
+    if not isinstance(raw, dict):
+        raise ValueError("Panel configuration must be an object")
+    version = raw.get("schemaVersion")
+    if type(version) is not int or version not in (1, PANEL_SCHEMA_VERSION):
+        raise UnsupportedConfigVersion("Unsupported panel configuration schema: {0}".format(version))
+    if version == 1:
+        raw_pages = [{"id": "page-1", "name": "第 1 页", "slots": raw.get("slots")}]
+    else:
+        raw_pages = raw.get("pages")
+    if not isinstance(raw_pages, list) or not raw_pages:
+        raise ValueError("Panel pages must be a non-empty array")
+    if any(not isinstance(page, dict) or not isinstance(page.get("slots"), list)
+           for page in raw_pages):
+        raise ValueError("Panel page slots must be an array")
+    warnings, pages, seen = [], [], set()
+    reserved = {str(page.get("id") or "").strip() for page in raw_pages}
+    for index, page in enumerate(raw_pages):
+        identity = _unique_panel_id(str(page.get("id") or "").strip(),
+                                    "page-{0}".format(index + 1), seen, reserved)
+        slots, slot_warnings = _normalize_panel_slots(page["slots"])
+        pages.append({"id": identity,
+                      "name": str(page.get("name") or "").strip() or "第 {0} 页".format(index + 1),
+                      "slots": slots})
+        warnings.extend(slot_warnings)
+    active = raw.get("activePageId") if version == 2 else pages[0]["id"]
+    if not isinstance(active, str) or active not in seen:
+        active = pages[0]["id"]
+    return {"config": {"schemaVersion": PANEL_SCHEMA_VERSION,
+                       "activePageId": active, "pages": pages}, "warnings": warnings}
+
+
+def _normalize_panel_slots(raw_slots):
     warnings = []
     slots = []
     seen_ids = set()
+    reserved_ids = {str(item.get("id") or "").strip() for item in raw_slots[:PANEL_SLOT_COUNT]
+                    if isinstance(item, dict)}
     for index in range(PANEL_SLOT_COUNT):
         item = raw_slots[index] if index < len(raw_slots) else None
         if item is None:
@@ -76,10 +167,8 @@ def normalize_panel(raw):
             warnings.append("已忽略第 {0} 个目标无效的面板格子".format(index + 1))
             slots.append(None)
             continue
-        item_id = str(item.get("id") or "slot-{0}".format(index + 1)).strip()
-        if not item_id or item_id in seen_ids:
-            item_id = "slot-{0}".format(index + 1)
-        seen_ids.add(item_id)
+        item_id = _unique_panel_id(str(item.get("id") or "").strip(),
+                                   "slot-{0}".format(index + 1), seen_ids, reserved_ids)
         label = str(item.get("label") or "").strip()
         normalized_item = {
             "id": item_id,
@@ -106,8 +195,7 @@ def normalize_panel(raw):
         slots.append(normalized_item)
     if len(raw_slots) != PANEL_SLOT_COUNT:
         warnings.append("面板格子数量已调整为 16 个")
-    return {"config": {"schemaVersion": PANEL_SCHEMA_VERSION, "slots": slots},
-            "warnings": warnings}
+    return slots, warnings
 
 
 def default_panel_label(item_type, target):
@@ -153,6 +241,39 @@ def panel_config_path():
     return os.path.join(config_directory(), "panel-v1.json")
 
 
+def desktop_exec_argv(commandline, name="", icon="", filename=""):
+    """Expand a desktop entry's Exec for a launch with no files or URLs.
+
+    Keep its fixed arguments (including env/Flatpak wrappers). Field-code
+    substitutions remain argv entries, never shell syntax.
+    """
+    tokens = shlex.split(str(commandline or ""))
+    if not tokens:
+        raise ValueError("应用启动命令为空")
+    command = []
+    for token in tokens:
+        if token in ("%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%v", "%m"):
+            continue
+        if token == "%i":
+            if icon:
+                command.extend(["--icon", icon])
+            continue
+
+        def expand(match):
+            code = match.group(1)
+            if not code:
+                raise ValueError("应用启动命令包含不完整的字段码")
+            if code == "%": return "%"
+            if code == "c": return name
+            if code == "k": return filename
+            if code in "fudDnNvm": return ""
+            raise ValueError("应用启动命令包含不支持的字段码：%" + code)
+
+        # Match even a trailing percent so malformed Exec values fail explicitly.
+        command.append(re.sub(r"%(.)|%$", expand, token))
+    if not command or not command[0]:
+        raise ValueError("应用启动命令缺少可执行文件")
+    return command
 def panel_item_from_drop_uri(uri, desktop_lookup=None):
     """Turn one text/uri-list entry into a panel item dict, or None.
 
@@ -209,22 +330,29 @@ class PanelStore(object):
             result = normalize_panel(self._read(self.path))
             result["source"] = "primary"
             return result
-        except (OSError, ValueError, TypeError) as primary_error:
+        except (OSError, UnsupportedConfigVersion):
+            raise
+        except (ValueError, TypeError) as primary_error:
             backup_path = self.path + ".bak"
+            result = None
             if os.path.exists(backup_path):
                 try:
                     result = normalize_panel(self._read(backup_path))
-                    result["warnings"].insert(
-                        0, "面板主配置损坏，已从备份恢复：{0}".format(primary_error))
-                    result["source"] = "backup"
-                    self.save(result["config"], create_backup=False)
-                    return result
+                except UnsupportedConfigVersion:
+                    raise
                 except (OSError, ValueError, TypeError):
                     pass
+            saved = preserve_invalid_config(self.path)
+            if result is not None:
+                result["warnings"].insert(
+                    0, "面板主配置损坏，已从备份恢复；原文件保存在 {0}：{1}".format(saved, primary_error))
+                result["source"] = "backup"
+                self.save(result["config"], create_backup=False)
+                return result
             defaults = create_default_panel()
             self.save(defaults, create_backup=False)
             return {"config": defaults,
-                    "warnings": ["面板配置损坏，已恢复为空面板：{0}".format(primary_error)],
+                    "warnings": ["面板配置损坏，已恢复为空面板；原文件保存在 {0}：{1}".format(saved, primary_error)],
                     "source": "defaults-recovery"}
 
     def save(self, config, create_backup=True):
@@ -237,8 +365,10 @@ class PanelStore(object):
                 backup_temp = self.path + ".bak.tmp"
                 shutil.copyfile(self.path, backup_temp)
                 os.replace(backup_temp, self.path + ".bak")
-            except (OSError, ValueError, TypeError):
-                pass
+            except (OSError, UnsupportedConfigVersion):
+                raise
+            except (ValueError, TypeError):
+                preserve_invalid_config(self.path)
         descriptor, temporary = tempfile.mkstemp(
             prefix="panel-v1.", suffix=".tmp", dir=self.directory)
         try:

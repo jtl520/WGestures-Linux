@@ -1,15 +1,22 @@
 param(
     [ValidateSet('Debug', 'Release')]
-    [string]$Configuration = 'Release'
+    [string]$Configuration = 'Release',
+    [string]$CompilerPath
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-$installation = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
-if (-not $installation) { throw 'Visual Studio compiler was not found.' }
-$compiler = Join-Path $installation 'MSBuild\Current\Bin\Roslyn\csc.exe'
+$compiler = $CompilerPath
+if (-not $compiler) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+        $installation = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+        if ($installation) { $compiler = Join-Path $installation 'MSBuild\Current\Bin\Roslyn\csc.exe' }
+    }
+    if (-not $compiler) { $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe' }
+}
+if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'A C# compiler was not found.' }
 $appOutput = Join-Path $repoRoot "WGestures.App\bin\$Configuration"
 $outputDirectory = Join-Path $repoRoot 'build\windows-window-actions'
 $output = Join-Path $outputDirectory 'WindowsWindowActionSmoke.exe'

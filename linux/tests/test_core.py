@@ -27,7 +27,7 @@ from wgestures.portable import export_portable_config, import_config
 from wgestures.panel import (PanelStore, create_default_panel,
                              favicon_cache_path, favicon_url,
                              find_running_process_pid, is_valid_favicon,
-                             normalize_panel, panel_item_from_drop_uri)
+                             normalize_panel, panel_item_from_drop_uri, panel_slots)
 from wgestures.settings import DEFAULTS
 from wgestures.storage import ConfigStore
 from wgestures.shortcut import (action_display_name, copy_accelerator,
@@ -93,33 +93,33 @@ class PanelConfigurationTests(unittest.TestCase):
 
     def test_panel_has_exactly_sixteen_slots_and_validates_targets(self):
         panel = create_default_panel()
-        panel["slots"][0] = {
+        panel_slots(panel)[0] = {
             "id": "browser", "label": "Example", "type": "url",
             "target": "https://example.com/path",
         }
-        panel["slots"].append({
+        panel_slots(panel).append({
             "id": "bad", "label": "Bad", "type": "url",
             "target": "javascript:alert(1)",
         })
         normalized = normalize_panel(panel)
-        self.assertEqual(len(normalized["config"]["slots"]), 16)
-        self.assertEqual(normalized["config"]["slots"][0]["target"],
+        self.assertEqual(len(panel_slots(normalized["config"])), 16)
+        self.assertEqual(panel_slots(normalized["config"])[0]["target"],
                          "https://example.com/path")
         self.assertTrue(normalized["warnings"])
 
     def test_panel_preserves_advanced_launch_and_browser_options(self):
         panel = create_default_panel()
-        panel["slots"][0] = {
+        panel_slots(panel)[0] = {
             "id": "editor", "label": "Editor", "type": "application",
             "target": "org.example.Editor.desktop", "arguments": "--new-window",
             "workingDirectory": "/tmp", "runAsAdministrator": True,
             "activateIfRunning": True, "description": "Text editor",
         }
-        panel["slots"][1] = {
+        panel_slots(panel)[1] = {
             "id": "site", "label": "Site", "type": "url",
             "target": "https://example.com", "browser": "firefox.desktop",
         }
-        slots = normalize_panel(panel)["config"]["slots"]
+        slots = panel_slots(normalize_panel(panel)["config"])
         self.assertEqual(slots[0]["arguments"], "--new-window")
         self.assertEqual(slots[0]["workingDirectory"], "/tmp")
         self.assertTrue(slots[0]["runAsAdministrator"])
@@ -128,15 +128,15 @@ class PanelConfigurationTests(unittest.TestCase):
 
     def test_panel_accepts_absolute_and_working_directory_executables(self):
         panel = create_default_panel()
-        panel["slots"][0] = {
+        panel_slots(panel)[0] = {
             "id": "studio", "label": "", "type": "application",
             "target": "/opt/android-studio/bin/studio.sh",
         }
-        panel["slots"][1] = {
+        panel_slots(panel)[1] = {
             "id": "jadx", "label": "JADX", "type": "application",
             "target": "./jadx-gui", "workingDirectory": "/opt/jadx/bin",
         }
-        slots = normalize_panel(panel)["config"]["slots"]
+        slots = panel_slots(normalize_panel(panel)["config"])
         self.assertEqual(slots[0]["target"],
                          "/opt/android-studio/bin/studio.sh")
         self.assertEqual(slots[0]["label"], "studio.sh")
@@ -146,13 +146,13 @@ class PanelConfigurationTests(unittest.TestCase):
     def test_panel_store_recovers_last_valid_backup(self):
         store = PanelStore(self.path)
         first = create_default_panel()
-        first["slots"][0] = {
+        panel_slots(first)[0] = {
             "id": "one", "label": "Home", "type": "folder",
             "target": os.path.abspath(self.directory),
         }
         store.save(first, create_backup=False)
         second = create_default_panel()
-        second["slots"][1] = {
+        panel_slots(second)[1] = {
             "id": "two", "label": "Web", "type": "url",
             "target": "https://example.com",
         }
@@ -161,7 +161,7 @@ class PanelConfigurationTests(unittest.TestCase):
             stream.write("{broken")
         loaded = store.load()
         self.assertEqual(loaded["source"], "backup")
-        self.assertEqual(loaded["config"]["slots"][0]["id"], "one")
+        self.assertEqual(panel_slots(loaded["config"])[0]["id"], "one")
 
     def test_favicon_helpers_validate_and_resolve(self):
         self.assertEqual(favicon_url("https://ChatGPT.com/x"),
@@ -574,10 +574,12 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_backend_selection_is_explicit(self):
         self.assertEqual(select_backend("x11", "XFCE", None)[0], "x11")
-        self.assertEqual(select_backend("wayland", "ubuntu:GNOME", 46)[0],
-                         "gnome46-wayland")
-        self.assertEqual(select_backend("wayland", "KDE", None)[0], "unsupported")
-        self.assertEqual(select_backend("wayland", "GNOME", 47)[0], "unsupported")
+        for version in (46, 47, 50, 999, None):
+            self.assertEqual(select_backend("wayland", "GNOME", version,
+                             {"gnome": {"available": True}})[0], "evdev")
+        # A desktop label/version alone is not evidence of an available API.
+        self.assertEqual(select_backend("wayland", "GNOME", 46)[0], "evdev")
+        self.assertEqual(select_backend("wayland", "KDE", None)[0], "evdev")
 
 
 if __name__ == "__main__":

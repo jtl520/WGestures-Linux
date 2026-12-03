@@ -5,6 +5,7 @@ import os
 
 def _load_catalog():
     paths = (
+        os.path.join(os.path.dirname(__file__), "..", "defaults", "panel-skins.json"),
         os.path.join(os.path.dirname(__file__), "..", "..", "gnome-extension",
                      "defaults", "panel-skins.json"),
         "/usr/share/gnome-shell/extensions/wgestures@yingdev.com/defaults/panel-skins.json",

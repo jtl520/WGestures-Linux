@@ -1,0 +1,4 @@
+# Access is assigned by logind to the active local desktop user. Keyboard event
+# devices and absolute-coordinate touchpads are not requested by this rule.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", TAG+="uaccess"
+SUBSYSTEM=="misc", KERNEL=="uinput", TAG+="uaccess", OPTIONS+="static_node=uinput"

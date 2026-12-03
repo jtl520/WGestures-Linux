@@ -8,13 +8,29 @@ import {createDefaultConfig, findMatchingProfile, normalizeConfig, resolveGestur
 import {importLegacyConfig} from '../core/importer.js';
 import {exportPortableConfig, importConfig} from '../core/portable.js';
 import {GestureSession, ReplayGuard} from '../core/input-state.js';
-import {createDefaultPanel, matchesExecutableName, normalizePanel, validPanelTarget, visiblePanelRows} from '../core/panel.js';
+import {createDefaultPanel, panelPage, matchesExecutableName, normalizePanel, validPanelTarget, visiblePanelRows} from '../core/panel.js';
 import {
     actionDisplayName, copyAccelerator, displayAccelerator, isTerminalIdentity,
     normalizeAccelerator, pasteAccelerator,
 } from '../core/shortcut.js';
 
+import {probeInputCapabilities} from '../core/capabilities.js';
+
 const tests = [];
+test('capabilities require working input devices, not a version number', () => {
+    const seat = {create_virtual_device: type => type === 1 ? {notify_button() {}, get_device_type: () => 1} : {notify_keyval() {}, get_device_type: () => 2}};
+    const shell = {stage: {connect() {}, disconnect() {}, get_context: () => ({get_backend: () => ({get_default_seat: () => seat})})}, get_pointer() {}};
+    const clutter = {InputDeviceType: {POINTER_DEVICE: 1, KEYBOARD_DEVICE: 2}};
+    assert.equal(probeInputCapabilities(shell, clutter).report.ready, true);
+    const legacy = {InputDeviceType: clutter.InputDeviceType, get_default_backend: () => ({get_default_seat: () => seat})};
+    delete shell.stage.get_context;
+    assert.equal(probeInputCapabilities(shell, legacy).report.ready, true);
+    seat.create_virtual_device = () => null;
+    assert.equal(probeInputCapabilities(shell, legacy).report.ready, false);
+    seat.create_virtual_device = () => { throw new Error('permission denied'); };
+    assert.match(probeInputCapabilities(shell, legacy).report.errors.join(' '), /permission denied/);
+    assert.equal(probeInputCapabilities({}, {}).report.ready, false);
+});
 test('compact panel preserves positions and reserves an add slot at row boundaries', () => {
     for (let count = 0; count <= 16; count++) {
         const slots = Array.from({length: 16}, (_, i) => i < count ? {id: i} : null);
@@ -93,19 +109,60 @@ test('gesture keys reject invalid input', () => {
     assert.throws(() => gestureKey('left-button', ['left']));
 });
 
+test('panel v1 migration preserves every slot and emits canonical v2 pages', () => {
+    const slots = Array(16).fill(null);
+    slots[15] = {id: 'last', type: 'application', target: '/usr/bin/true', label: 'Last'};
+    const migrated = normalizePanel({schemaVersion: 1, slots}).config;
+    assert.equal(migrated.schemaVersion, 2);
+    assert.equal(migrated.activePageId, 'page-1');
+    assert.equal(migrated.pages.length, 1);
+    assert.equal(migrated.pages[0].name, '第 1 页');
+    assert.deepEqual(migrated.pages[0].slots, slots);
+    assert.equal(Object.hasOwn(migrated, 'slots'), false);
+    assert.deepEqual(normalizePanel(migrated).config, migrated);
+});
+
+test('panel pages preserve order without a page cap and recover invalid selection', () => {
+    const pages = Array.from({length: 100}, (_, i) => ({id: `p-${i}`, name: `Page ${i}`, slots: Array(16).fill(null)}));
+    const normalized = normalizePanel({schemaVersion: 2, activePageId: 'p-99', pages}).config;
+    assert.deepEqual(normalized.pages, pages);
+    assert.equal(panelPage(normalized).id, 'p-99');
+    assert.equal(normalizePanel({...normalized, activePageId: 'missing'}).config.activePageId, 'p-0');
+    assert.throws(() => panelPage(normalized, 'missing'), /不存在/);
+    for (const activePageId of [{}, [], false, 2, null])
+        assert.equal(normalizePanel({...normalized, activePageId}).config.activePageId, 'p-0');
+});
+
+test('panel repairs duplicate and missing IDs without stealing reserved IDs', () => {
+    const item = id => ({id, type: 'application', target: '/usr/bin/true'});
+    const pages = ['', 'page-1', 'same', 'same', 'page-4', 'page-4-2'].map(id => ({id, slots: []}));
+    pages[0].slots = [item(''), item('slot-1'), item('same'), item('same'), item('slot-4'), item('slot-4-2')];
+    const normalized = normalizePanel({schemaVersion: 2, pages}).config;
+    assert.deepEqual(normalized.pages.map(page => page.id), ['page-1-2', 'page-1', 'same', 'page-4-3', 'page-4', 'page-4-2']);
+    assert.deepEqual(normalized.pages[0].slots.filter(Boolean).map(slot => slot.id),
+        ['slot-1-2', 'slot-1', 'same', 'slot-4-3', 'slot-4', 'slot-4-2']);
+    assert.deepEqual(normalizePanel(normalized).config, normalized);
+});
+
+test('panel rejects malformed page containers and future versions instead of dropping pages', () => {
+    for (const pages of [[], null, [null], [{id: 'bad'}], [[], {slots: []}], [{slots: []}, {slots: 'bad'}]])
+        assert.throws(() => normalizePanel({schemaVersion: 2, pages}));
+    assert.throws(() => normalizePanel({schemaVersion: 3, pages: [{slots: []}]}), /Unsupported/);
+});
+
 test('quick panel keeps sixteen validated slots', () => {
     const panel = createDefaultPanel();
-    assert.equal(panel.slots.length, 16);
-    panel.slots[0] = {
+    assert.equal(panel.pages[0].slots.length, 16);
+    panel.pages[0].slots[0] = {
         id: 'browser', label: '', type: 'url', target: 'https://example.com/path',
         browser: 'firefox.desktop', description: 'Example site',
     };
-    panel.slots.push({id: 'bad', label: 'Bad', type: 'url', target: 'javascript:alert(1)'});
+    panel.pages[0].slots.push({id: 'bad', label: 'Bad', type: 'url', target: 'javascript:alert(1)'});
     const normalized = normalizePanel(panel);
-    assert.equal(normalized.config.slots.length, 16);
-    assert.equal(normalized.config.slots[0].label, 'example.com');
-    assert.equal(normalized.config.slots[0].browser, 'firefox.desktop');
-    assert.equal(normalized.config.slots[0].description, 'Example site');
+    assert.equal(normalized.config.pages[0].slots.length, 16);
+    assert.equal(normalized.config.pages[0].slots[0].label, 'example.com');
+    assert.equal(normalized.config.pages[0].slots[0].browser, 'firefox.desktop');
+    assert.equal(normalized.config.pages[0].slots[0].description, 'Example site');
     assert.ok(normalized.warnings.length > 0);
     assert.equal(validPanelTarget('url', 'https://example.com'), true);
     assert.equal(validPanelTarget('url', 'file:///tmp/test'), false);
@@ -166,15 +223,12 @@ test('GNOME panel reuses its tile tree and refreshes cached site icons', () => {
     assert.doesNotMatch(shellPanelSource, /showAt\(x, y\) \{\s*this\._reload\(\)/);
 });
 
-test('GNOME panel keeps right and X gestures working outside the panel', () => {
-    assert.ok(extensionSource.includes(
-        '_handleVisiblePanelEvent(event, type) {'));
-    assert.ok(extensionSource.includes(
-        'if (this._panel.containsActor(actor))'));
-    assert.ok(extensionSource.includes(
-        'return this._onButtonPress(event, buttonNumber, buttonName);'));
-    assert.ok(extensionSource.includes(
-        'return this._onButtonRelease(event, buttonNumber, buttonName);'));
+test('GNOME integration distinguishes panel clicks from device gestures', () => {
+    assert.match(extensionSource, /BeginGesture\(\)/);
+    assert.match(extensionSource, /passthrough: true/);
+    assert.match(extensionSource, /integrationReady: true/);
+    assert.match(extensionSource, /capture: false/);
+    assert.doesNotMatch(extensionSource, /_onButtonPress/);
 });
 
 test('GNOME panel activates a running application instead of spawning a copy', () => {

@@ -33,6 +33,15 @@
       <default>'system'</default>
       <summary>Built-in quick-panel skin, or follow the system appearance</summary>
     </key>
+    <key name="panel-scale" type="i">
+      <range min="50" max="200"/>
+      <default>100</default>
+      <summary>Quick-panel scale percentage</summary>
+    </key>
+    <key name="panel-default-expanded" type="b">
+      <default>false</default>
+      <summary>Show all quick-panel rows each time the panel opens</summary>
+    </key>
     <key name="direction-mode" type="i">
       <range min="4" max="8"/>
       <default>8</default>

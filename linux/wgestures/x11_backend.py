@@ -74,7 +74,9 @@ class X11Backend(object):
             self.settings, self._cancel_for_monitor_change,
             self._record_frame_latency)
         self.panel = QuickPanel(self._panel_closed,
-                                get_skin=lambda: self.settings.get("panel-skin"))
+                                get_skin=lambda: self.settings.get("panel-skin"),
+                                get_scale=lambda: self.settings.get("panel-scale"),
+                                get_default_expanded=lambda: self.settings.get("panel-default-expanded"))
         # 后台预热应用记录缓存：开机后第一次弹出面板不再扫描全部 desktop。
         prewarm_application_records_async()
         self._panel_candidate = None
@@ -109,6 +111,7 @@ class X11Backend(object):
 
     def _connect_settings(self):
         self.settings.connect("panel-skin", self.panel.refresh_appearance)
+        self.settings.connect("panel-scale", self.panel.refresh_layout)
         for key in (
                 "enabled", "paused", "trigger-buttons", "direction-mode",
                 "start-threshold", "segment-threshold", "config-revision",
@@ -749,8 +752,11 @@ class X11Backend(object):
         try:
             if not os.path.isdir(directory):
                 os.makedirs(directory, 0o700)
+            with open("/proc/self/stat") as stream:
+                process_start = stream.read().rsplit(")", 1)[1].split()[19]
             value = {
                 "pid": os.getpid(),
+                "processStart": process_start,
                 "backend": "x11",
                 "triggerGrabStatus": status,
                 "buttons": list(self.settings.get("trigger-buttons")),

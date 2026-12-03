@@ -20,7 +20,6 @@ namespace WGestures.Core.Impl.Windows
     public class Win32MousePathTracker2 : IPathTracker
     {
         private const int SIMULATED_EVENT_TAG = 19900620;
-        static readonly Version OSVersion = Environment.OSVersion.Version;
 
         #region properties
         /// <summary>
@@ -57,6 +56,11 @@ namespace WGestures.Core.Impl.Windows
         /// 只有面板表面上的右键/X 键被让给面板自身；面板以外的手势照常识别。
         /// </summary>
         public Func<Point, bool> PanelSurfaceHitTest { get; set; }
+
+        // UI-thread snapshots only: editors retain their own Escape handling,
+        // while the popup and its context menu can close even without focus.
+        public Func<bool> PanelDismissalAllowed { get; set; }
+        public Func<Point, bool> PanelDismissalHitTest { get; set; }
 
         /// <summary>
         ///获取和设置鼠标键按下后至少移动多少距离才开始跟踪手势，单位为像素
@@ -228,8 +232,11 @@ namespace WGestures.Core.Impl.Windows
 
         private bool _initialMoveValid;
 
-        private bool _isPaused;
+        private volatile bool _isPaused;
         private bool _isStopped;
+        // Serialize pause transitions with the hook callbacks. The parser does
+        // not hold this lock while resolving or executing gesture actions.
+        private readonly object _inputStateLock = new object();
 
         //避免滚轮事件发布过于频繁
         //用于记录鼠标滚轮事件上一次发生的时间，如果时间间隔小于一定值，则不发布新的事件。
@@ -240,6 +247,7 @@ namespace WGestures.Core.Impl.Windows
         private bool _captured;
         private bool _gestureCanceled;
         private bool _middlePanelCandidate;
+        private bool _panelEscapePressed;
         private bool _middlePanelCandidateCanceled;
         private Point _middlePanelStart;
         private GestureTriggerButton _gestureBtn;
@@ -276,13 +284,6 @@ namespace WGestures.Core.Impl.Windows
             // canceled. Windows-key gesturing itself remains configurable.
             _mouseKbdHook.KeyboardHookEvent += KeyboardHookProc;
 
-            //Touch Only Support Win8+
-            if (OSVersion.Major >= 6 && OSVersion.Minor > 1)
-            {
-                //太难弄，暂时屏蔽
-                //_touchHook = new TouchHook();
-            }
-
             _edgeDetector = new EdgeInteractDetector(_mouseKbdHook);
             _edgeDetector.Rub += EdgeDetector_Rub;
 
@@ -313,8 +314,6 @@ namespace WGestures.Core.Impl.Windows
             Trace.WriteLine("CrossGestures tracker run loop starting on managed thread " +
                             Thread.CurrentThread.ManagedThreadId);
             _mouseKbdHook.Install();
-            //Touch Only Support Win8+
-            //if (OSVersion.Major >= 6 && OSVersion.Minor > 1) _touchHook.Install();
 
 
             while (true)
@@ -327,6 +326,12 @@ namespace WGestures.Core.Impl.Windows
                     if (msg.message == WM.GESTBTN_MOVE) _moveMessagePending = false;
                     UpdateContextAndEventArgs(false);
                 }
+
+                // Queued input predating a pause must not execute later. Keep
+                // control requests alive so a paused tracker can resume/stop.
+                if (_isPaused && msg.message != WM.PAUSE_RESUME &&
+                    msg.message != WM.GUI_REQUEST && msg.message != WM.STOP)
+                    continue;
 
                 switch (msg.message)
                 {
@@ -386,13 +391,18 @@ namespace WGestures.Core.Impl.Windows
             set
             {
                 if (_isStopped) throw new InvalidOperationException("已处于停止状态");
-                _isPaused = value;
+                lock (_inputStateLock)
+                {
+                    // Stop accepting input immediately. Resuming is deferred
+                    // until the parser has canceled the previous gesture.
+                    if (value) _isPaused = true;
+                    Post(WM.PAUSE_RESUME, value ? 1 : 0);
+                }
                 if (value)
                 {
                     var close = MiddlePanelCloseRequested;
                     if (close != null) close();
                 }
-                Post(WM.PAUSE_RESUME, value ? 1 : 0);
             }
         }
 
@@ -416,6 +426,11 @@ namespace WGestures.Core.Impl.Windows
         //NOTE: hook procs run in a separate thread.
         private void MouseHookProc(MouseKeyboardHook.MouseHookEventArgs e)
         {
+            lock (_inputStateLock) HandleMouseHookEvent(e);
+        }
+
+        private void HandleMouseHookEvent(MouseKeyboardHook.MouseHookEventArgs e)
+        {
             //处理 左键 + 中键 用于 暂停继续的情形
             if( HandleSpecialButtonCombination(e) ) return;
             if (_isPaused) return;
@@ -437,6 +452,20 @@ namespace WGestures.Core.Impl.Windows
             _curPos = new Point(e.X, e.Y);
 
             var m = e.Msg;
+
+            if (PanelInteractionActive && (m == MouseMsg.WM_LBUTTONDOWN ||
+                m == MouseMsg.WM_RBUTTONDOWN || m == MouseMsg.WM_XBUTTONDOWN))
+            {
+                var canDismiss = PanelDismissalAllowed;
+                var hitTest = PanelDismissalHitTest;
+                if (canDismiss != null && canDismiss() && hitTest != null && !hitTest(_curPos))
+                {
+                    var close = MiddlePanelCloseRequested;
+                    if (close != null) close();
+                    // Do not consume the press or its release. The application
+                    // under the pointer must receive its ordinary click/gesture.
+                }
+            }
 
             if (MiddlePanelEnabled && (m == MouseMsg.WM_MBUTTONDOWN ||
                 m == MouseMsg.WM_MBUTTONUP || m == MouseMsg.WM_MOUSEMOVE) &&
@@ -640,7 +669,14 @@ namespace WGestures.Core.Impl.Windows
                         }
 
                         //是手势键up
-                        if (m == gestBtn_as_MouseMsg)
+                        var sameButton = m == gestBtn_as_MouseMsg;
+                        if (sameButton && m == MouseMsg.WM_XBUTTONUP)
+                        {
+                            var released = (XButtonNumber)(mouseData.mouseData >> 16);
+                            sameButton = (_gestureBtn == GestureTriggerButton.X1 && released == XButtonNumber.One) ||
+                                         (_gestureBtn == GestureTriggerButton.X2 && released == XButtonNumber.Two);
+                        }
+                        if (sameButton)
                         {
                               Trace.WriteLine("CrossGestures path end: button=" + _gestureBtn + ", position=" + _curPos);
                               _captured = false;
@@ -665,11 +701,40 @@ namespace WGestures.Core.Impl.Windows
 
         private void KeyboardHookProc(MouseKeyboardHook.KeyboardHookEventArgs e)
         {
-            if (_isPaused || _simulatingInput ||
-                e.lParam.dwExtraInfo.ToUInt64() == (ulong)SIMULATED_EVENT_TAG)
+            lock (_inputStateLock) HandleKeyboardHookEvent(e);
+        }
+
+        private void HandleKeyboardHookEvent(MouseKeyboardHook.KeyboardHookEventArgs e)
+        {
+            if (e.lParam.dwExtraInfo.ToUInt64() == (ulong)SIMULATED_EVENT_TAG) return;
+            // Pair an already consumed physical press even across pause changes.
+            // Tagged synthetic keys must not clear the physical-key state.
+            if (e.key == Keys.Escape && _panelEscapePressed)
+            {
+                e.Handled = true;
+                if (e.Type == KeyboardEventType.KeyUp) _panelEscapePressed = false;
+                return;
+            }
+            if (_isPaused || _simulatingInput)
             {
                 Debug.WriteLine("paused or simulating");
                 return;
+            }
+            if (e.key == Keys.Escape)
+            {
+                var canDismiss = PanelDismissalAllowed;
+                if (!_captured && e.Type == KeyboardEventType.KeyDown &&
+                    PanelInteractionActive && canDismiss != null && canDismiss())
+                {
+                    var close = MiddlePanelCloseRequested;
+                    if (close != null)
+                    {
+                        _panelEscapePressed = true;
+                        e.Handled = true;
+                        close();
+                        return;
+                    }
+                }
             }
             if (_captured && e.key == Keys.Escape)
             {
@@ -963,11 +1028,15 @@ namespace WGestures.Core.Impl.Windows
 
         private void StayTimeoutProc(object o, ElapsedEventArgs e)
         {
-            _stayTimer.Stop();
-            _moveCount = 0;
-            _isTimeout = true;
-
-            Post(WM.STAY_TIMEOUT);
+            lock (_inputStateLock)
+            {
+                // Elapsed can already be queued when Stop() is called.
+                if (_isPaused || !_captured) return;
+                _stayTimer.Stop();
+                _moveCount = 0;
+                _isTimeout = true;
+                Post(WM.STAY_TIMEOUT);
+            }
         }
 
         private void UpdateContextAndEventArgs(bool captureTarget)
@@ -976,11 +1045,18 @@ namespace WGestures.Core.Impl.Windows
             {
                 _currentContext.StartPoint = _curPos; //ToLeftDownCoord(ref _curPos);
 
-                // Freeze the target at mouse-down. Re-resolving WindowFromPoint when
-                // the command runs is unreliable for Chromium/WebView applications:
-                // it can return a compositor child instead of the focused editor.
+                // Freeze the pointer's root before the trail overlay is shown.
+                // Child surfaces can disappear while their application stays open.
+                var pointerWindow = Native.WindowFromPoint(
+                    new Native.POINT() { x = _curPos.X, y = _curPos.Y });
+                var windowControlTarget = Native.GetAncestor(pointerWindow, Native.GetAncestorFlags.GetRoot);
+                _currentContext.WindowControlTarget = windowControlTarget;
+                _currentContext.WindowControlTargetProcessId = windowControlTarget == IntPtr.Zero
+                    ? 0 : Native.GetProcessIdByWindowHandle(windowControlTarget);
+
+                // Keep the existing preference for shortcuts and app matching.
                 var targetWindow = PreferWindowUnderCursorAsTarget
-                    ? Native.WindowFromPoint(new Native.POINT() { x = _curPos.X, y = _curPos.Y })
+                    ? pointerWindow
                     : Native.GetForegroundWindow();
                 if (targetWindow == IntPtr.Zero)
                     targetWindow = Native.GetForegroundWindow();
@@ -1225,22 +1301,23 @@ namespace WGestures.Core.Impl.Windows
 
         private void OnPauseResume(bool pause)
         {
-            if (pause)
+            lock (_inputStateLock)
             {
-                Debug.WriteLine("Pausing");
-                _isPaused = true;
+                _isPaused = pause;
+                if (pause)
+                {
+                    // Do not replay a click or finish an action on pause. The
+                    // physical release may happen while capture is disabled.
+                    _captured = false;
+                    _gestureCanceled = false;
+                    _isVirtualGesturing = false;
+                    _middlePanelCandidate = false;
+                    _middlePanelCandidateCanceled = false;
+                    if (_stayTimer != null) _stayTimer.Stop();
+                }
+                if (_edgeDetector != null) _edgeDetector.Paused = pause;
             }
-            else
-            {
-                Debug.WriteLine("Resuming");
-                _isPaused = false;
-            }
-
-
-            if (_edgeDetector != null)
-            {
-                _edgeDetector.Paused = _isPaused;
-            }
+            if (pause) OnCancel();
         }
 
         private void OnStop()

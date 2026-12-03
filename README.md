@@ -7,15 +7,17 @@
 2.2.0 的默认设置窗口在 Ubuntu/X11、Ubuntu/GNOME Wayland 和 Windows 10/11
 共用 `settings-ui/` 中的本地 HTML、CSS、JavaScript。页面沿用 Ubuntu 的常规、
 手势、应用配置、导入与恢复结构；常用手势和应用配置在同一界面编辑。
-Linux 使用 WebKitGTK，Windows 使用 WebView2。Windows 安装器在缺少 WebView2
-时联网安装运行时；Windows 7/8.1 和缺少网页运行时的环境保留原生兼容设置。
+Linux 使用 WebKitGTK，Windows 使用 WebView2，加载同一份设置页面和样式。
+Windows 安装包内置离线 WebView2 运行库；缺少依赖或启动失败时提示修复，不再切换到旧设置界面。
+当前 Windows 安装包支持 Windows 10/11。
 Windows 的 Lua、CMD、热角、滚轮修饰动作及 `.wgb` 完整备份仍从“更多 Windows
 设置”进入原编辑器；不会因打开新界面而转换或删除这些配置。
 
 
 CrossGestures 是面向 Windows、Ubuntu、Kali 和其他 Debian 系桌面的全局鼠标手势软件。
-Linux 版本采用双后端：GNOME Shell 扩展负责 Ubuntu 24.04 Wayland，
-Python/GTK3 常驻进程负责 Ubuntu 18.04、Kali Xfce 及其他 X11 桌面。
+Linux 按输入能力选择后端：X11 使用 XTEST，Wayland 使用 evdev/uinput。
+GNOME Shell 扩展提供轨迹、快捷面板、窗口识别和窗口动作，不承担全局鼠标捕获。
+设备后端运行于普通用户，需要一次管理员设备授权。
 
 原 Windows C# 工程现已重新纳入构建和发布：Win32 后端负责 Windows 7 SP1、
 Windows 8.1、Windows 10 和 Windows 11，其中 Windows 10/11 是主要目标。
@@ -23,8 +25,10 @@ Linux 与 Windows 构建彼此独立，并由各自的 CI 工作流验证。
 两端设置界面都可导入、导出 `.cgestures` 跨平台配置；通用手势可直接迁移，
 平台专属动作会明确报告并安全跳过。
 
-Windows、GNOME 46 Wayland 和 GTK3/X11 都提供独立的紧凑中键快捷面板。
-在“常规”设置中启用“中键面板”后，短按中键会在鼠标附近显示四列快捷项；末尾空行自动收起，整行填满时保留下一行用于添加，最多 16 个位置。点击“展开”可显示全部位置，再次打开恢复紧凑布局；
+Windows、GNOME Wayland 和 GTK3/X11 都提供独立的紧凑中键快捷面板。
+在“常规”设置中启用“中键面板”后，短按中键会在鼠标附近显示四列快捷项；末尾空行自动收起，整行填满时保留下一行用于添加，每页最多 16 个位置。点击“展开”可显示当前页全部位置；每次打开按“默认状态”选择折叠或展开。
+底部左右按钮或滚轮可切换页面，“＋”添加空白页，删除页按钮在确认后删除当前页（至少保留一页）；重新打开或重启后保留上次所在页。
+
 格子可启动软件、打开文件、文件夹或 HTTP/HTTPS 网址。空格点击或右键直接提供这四种
 新建动作，已有格子右键可编辑或删除；Windows 和 GTK3/X11 面板支持把文件、
 文件夹或 .desktop 启动器拖到空格子创建条目（网址链接拖入会成为网址格子），
@@ -56,7 +60,8 @@ Linux 的“启动软件”还支持没有 `.desktop` 项的程序：在“选�
 
 | 系统 | 桌面会话 | 后端 | 支持级别 |
 | --- | --- | --- | --- |
-| Ubuntu 24.04 | GNOME 46 / Wayland | GNOME Shell 扩展 | 主力目标 |
+| Linux / GNOME | Wayland | evdev/uinput + Shell 桌面集成 | 按能力检测 |
+| Linux / 其他桌面 | Wayland | evdev/uinput 基础手势 | 桌面附加功能取决于集成接口 |
 | Ubuntu 18.04 | GNOME / Xorg | Python/GTK3 X11 | 兼容目标 |
 | Kali 2026.2 | Xfce / X11 | Python/GTK3 X11 | 兼容目标 |
 | 其他 Debian 系桌面 | X11 | Python/GTK3 X11 | 尽力兼容 |
@@ -65,13 +70,33 @@ Linux 的“启动软件”还支持没有 `.desktop` 项的程序：在“选�
 | Windows 8.1 | Win32 | C#/.NET Framework 4.8 | 兼容目标 |
 | Windows 7 SP1 | Win32 | C#/.NET Framework 4.8 | 兼容目标 |
 
-GNOME/KDE 的其他 Wayland 组合暂不支持。Ubuntu 18.04 已结束标准安全支持；
-这里的兼容声明仅针对 CrossGestures 本身。
+Wayland 基础模式支持相对坐标鼠标、普通点击回放、快捷键、启动和命令动作。
+非 GNOME 桌面暂不提供轨迹、快捷面板、窗口控制及按应用匹配；快捷键按物理键码发送。
+触摸板和绝对坐标设备不接管。基础设备模式不拦截键盘，因此暂不提供 Esc 取消手势。
+未知桌面或版本不会被名称拦截，但缺少实际能力时会明确报告。
 
 Windows 8.0 不支持，因为 .NET Framework 4.8 不支持该系统。Windows 7 SP1 和
 Windows 8.1 已结束系统安全支持，而且 GitHub Actions 没有对应 Runner；发布前仍
 需要在虚拟机完成实机验收。Windows 安装和构建说明见
 [Windows 中文说明](README.windows.zh-CN.md)。
+
+## 从源码安装能力检测版
+
+此分支的设备后端尚未包含在旧 Release 安装包中。在仓库目录执行：
+
+```sh
+sudo ./tools/install-device-access.sh
+python3 tools/install-user.py
+~/.local/bin/wgestures --enable
+~/.local/bin/wgestures --diagnose
+```
+
+安装器仅授权相对坐标鼠标及 uinput，不以 root 运行手势或用户命令。
+用户级安装会备份原有文件；扩展首次安装需要注销再登录才能被当前 GNOME 发现。
+基础设备手势可以先运行。设置中暂停/禁用会解除鼠标抓取，锁屏/切换用户也会暂停。
+
+GNOME 要求 `shell-version` 列表才能加载扩展。启动时仅为本扩展补充当前 Shell 版本，
+随后实际探测 API；不修改系统的扩展版本校验开关，也不承诺未测试版本全部功能可用。
 
 ## Windows 10/11 安装
 
@@ -119,7 +144,7 @@ sudo apt purge wgestures
 
 ## Ubuntu 24.04 安装（推荐）
 
-Ubuntu 24.04 GNOME 46 Wayland 是本项目的主要支持环境。请在普通桌面用户的
+Ubuntu 24.04 GNOME Wayland 是本项目的主要支持环境。请在普通桌面用户的
 终端中执行以下步骤，不要使用 root 用户运行 `wgestures` 命令。
 
 ### 1. 确认桌面会话
@@ -129,9 +154,8 @@ gnome-shell --version
 echo "$XDG_CURRENT_DESKTOP / $XDG_SESSION_TYPE"
 ```
 
-正常应看到 GNOME Shell `46.x`、桌面包含 `GNOME`、会话类型为 `wayland`。
-如果显示 `x11`，CrossGestures 会改用 X11 后端；KDE Wayland、GNOME 47 及更高版本
-目前不在本版支持范围内。
+会话为 `wayland` 时检测 evdev/uinput 设备访问，`x11` 时检测 X11/XTEST。
+GNOME 的版本仅用于扩展加载器元数据，不用于判断输入后端是否支持。
 
 ### 2. 下载并安装
 
@@ -162,7 +186,7 @@ wgestures --diagnose
 ```
 
 正常结果应包含 `enabled=true`、`paused=false`，诊断后端应为
-`gnome46-wayland`，且不应报告缺少依赖。随后打开设置：
+`evdev`，且不应报告缺少依赖。随后打开设置：
 
 ```sh
 wgestures --settings
@@ -191,8 +215,7 @@ wgestures --settings
 - “恢复默认值”会替换现有手势配置。已有自定义配置时请先在“导入与恢复”页
   导出备份，或手动添加新的置顶手势。
 - GNOME 扩展负责后台运行和顶部面板入口；关闭设置窗口不会停用鼠标手势。
-- 本版只承诺 GNOME Shell 46。系统升级到新的 GNOME 大版本前，请先查看项目
-  Release 中的兼容说明。
+- `--diagnose` 分别报告设备权限、已捕获鼠标、桌面集成与运行错误。扩展加载成功本身不代表全局输入已捕获。
 
 ## Ubuntu 18.04、Kali 与其他 Debian 系安装
 
@@ -220,7 +243,7 @@ wgestures --diagnose
 - 单方向手势提供约 ±35° 的轨迹容错，鼠标按钮和精确多段手势仍严格匹配。
 - 默认预置四个手势：右键向上复制、向下粘贴、“下→右→下”发送 Enter、
   “上→右→上”切换窗口置顶。
-- X11 登录后自动启动并显示托盘菜单；GNOME 46 Wayland 使用顶部面板指示器。
+- X11 登录后自动启动并显示托盘菜单；GNOME Wayland 使用顶部面板指示器。
 - “常规”页可由用户开关登录自启动和最小化/关闭到托盘。
 - 成功提示优先显示手势名称，默认 300 毫秒淡出。
 
@@ -242,8 +265,8 @@ wgestures --diagnose --json
 用户配置保存在 `$XDG_CONFIG_HOME/wgestures/gestures-v1.json`。安装、升级或
 卸载 `.deb` 均不会删除用户配置。快捷面板另存为
 `$XDG_CONFIG_HOME/wgestures/panel-v1.json`；Windows 对应文件位于当前版本的
-`%LOCALAPPDATA%\YingDev.com\WGestures\...\panel-v1.json`。两端面板配置首版
-互相独立，不随 `.cgestures` 导入导出。
+`%LOCALAPPDATA%\YingDev.com\WGestures\...\panel-v1.json`。文件名保持不变，多页内容使用 schemaVersion 2；旧单页配置自动作为第 1 页读取，首次保存时保留原文件备份。
+两端面板配置互相独立，不随 `.cgestures` 导入导出。
 
 ## Windows / Linux 配置互传
 
@@ -257,7 +280,7 @@ wgestures --diagnose --json
 ## 源码结构
 
 - `settings-ui/`：两端共用的设置页面、样式、脚本与字体。
-- `gnome-extension/`：GNOME Shell 46 Wayland 扩展和原生兼容设置页。
+- `gnome-extension/`：GNOME Shell Wayland 扩展和共享设置入口。
 - `linux/`：兼容 Python 3.6 的 X11 后端、WebKitGTK 设置宿主、原生兼容页及测试。
 - `packaging/`、`debian/`：命令入口、自动启动、man page 和 Debian 打包。
 - `tests/fixtures/`：JavaScript/Python 双后端共用的一致性测试向量。

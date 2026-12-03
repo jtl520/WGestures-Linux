@@ -10,15 +10,18 @@ check:
 	node --check gnome-extension/prefs.js
 	node --check settings-ui/app.js
 	node --check gnome-extension/shell/panel.js
+	node --check gnome-extension/tests/runtime-regressions.mjs
 	glib-compile-schemas --strict --dry-run gnome-extension/schemas
 
 test: test-python test-js
+	python3 tools/panel-pages-parity.py
 
 test-python:
 	python3 -m unittest discover -s linux/tests -v
 
 test-js:
 	node gnome-extension/tests/run-tests.mjs
+	node gnome-extension/tests/runtime-regressions.mjs
 
 extension-zip: check test
 	rm -rf build

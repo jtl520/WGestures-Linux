@@ -22,13 +22,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential debhelper libglib2.0-bin lintian nodejs npm \
-            python3 python3-cairo python3-gi python3-gi-cairo python3-xlib \
-            gir1.2-gtk-3.0 gir1.2-webkit2-4.1 xvfb xauth fonts-noto-cjk zip
+            python3 python3-evdev python3-cairo python3-gi python3-gi-cairo python3-xlib \
+            gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gjs dbus-x11 openbox xvfb xauth fonts-noto-cjk zip
 
       - name: Run checks and tests
         run: |
           make -f Makefile.ubuntu check
-          make -f Makefile.ubuntu test
+          xvfb-run -a dbus-run-session -- sh -ec '
+            openbox > /tmp/crossgestures-openbox.log 2>&1 &
+            wm_pid=$!
+            trap "kill $wm_pid 2>/dev/null || true" EXIT
+            sleep 1
+            GSETTINGS_BACKEND=memory make -f Makefile.ubuntu test
+          '
+
+      - name: Test D-Bus delivery and GNOME configuration recovery
+        run: |
+          dbus-run-session -- python3 tools/evdev-dbus-smoke.py
+          gjs -m tools/gnome-storage-regressions.js
 
       - name: Test shared settings and native bridge
         run: xvfb-run -a python3 tools/test-settings-webkit.py --output-dir build/settings-verification

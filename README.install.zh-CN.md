@@ -6,7 +6,7 @@
 
 | 系统 | 需要使用的会话 | 后端 |
 | --- | --- | --- |
-| Ubuntu 24.04 | GNOME 46 / Wayland | GNOME Shell 扩展 |
+| Linux | Wayland | evdev/uinput；GNOME 扩展提供桌面集成 |
 | Ubuntu 24.04 | GNOME / Xorg | X11 后台进程 |
 | Ubuntu 18.04 | GNOME / Xorg | X11 后台进程 |
 | Kali Xfce | X11 | X11 后台进程 |
@@ -19,8 +19,15 @@ echo "$XDG_CURRENT_DESKTOP / $XDG_SESSION_TYPE"
 ```
 
 Ubuntu 24.04 的 GNOME 会话可以是 `wayland` 或 `x11`；程序会选择对应后端。
-Ubuntu 18.04、Kali Xfce 应看到 `x11`。KDE Wayland、非 GNOME 46 的 GNOME Wayland 以及其他
-Wayland 合成器目前不支持；请在登录界面选择 X11/Xorg 会话。
+X11 检测显示服务与 XTEST；Wayland 检测鼠标设备与 uinput 的实际访问能力。
+GNOME 版本不再作为输入后端的拒绝条件。其他 Wayland 桌面提供基础手势模式。
+
+## 源码能力检测版
+
+旧发行包不含设备后端。当前分支使用 `sudo ./tools/install-device-access.sh` 安装
+python3-evdev 并授权设备，再运行 `python3 tools/install-user.py` 安装普通用户版本。
+`wgestures --enable` 启动输入服务；GNOME 桌面集成首次安装需要重新登录。
+完整支持范围及限制见 README 的“支持范围”。
 
 ## 2. 安装前是否需要手动安装依赖
 
@@ -54,7 +61,7 @@ wgestures --diagnose
 
 诊断不应出现“缺少依赖”。然后根据桌面会话完成下面对应的首次启用步骤。
 
-## 4. Ubuntu 24.04 GNOME 46 / Wayland 首次启用
+## 4. GNOME / Wayland 首次启用
 
 > **重要：** 以下 `wgestures` 命令必须在已登录图形桌面的普通用户终端中运行，
 > 不要加 `sudo`。以 root 运行会读写 root 的配置，也无法控制当前用户的
@@ -74,7 +81,7 @@ wgestures --diagnose
 ```
 
 状态应包含 `enabled=true`、`paused=false`，诊断中的后端应为
-`gnome46-wayland`。打开设置：
+`evdev`。打开设置：
 
 ```sh
 wgestures --settings
@@ -218,8 +225,9 @@ dconf 状态、旧手动安装扩展及卸载后验证步骤见
 
 ### 诊断显示“不支持 Wayland 会话”
 
-Ubuntu 24.04 只支持 GNOME Shell 46 Wayland。Kali、Ubuntu 18.04 和其他
-桌面请在登录界面选择 X11/Xorg 会话，然后再次运行 `wgestures --diagnose`。
+当前源码分支使用设备后端。运行 `wgestures --diagnose` 检查 `python3-evdev`、
+相对坐标鼠标和 `/dev/uinput`；首次执行 `sudo ./tools/install-device-access.sh` 授权。
+旧 Release 仍有版本限制，请按 README 的源码安装步骤更新。
 
 ### X11 下右键完全没有反应
 

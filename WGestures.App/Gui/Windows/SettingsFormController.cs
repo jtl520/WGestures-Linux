@@ -86,8 +86,7 @@ namespace WGestures.App.Gui.Windows
             HotCornerCommandViewFactory.Register<CmdCommand, CmdCommandView>();
             #endregion
 
-            _form = SharedSettingsForm.IsAvailable()
-                ? (Form)new SharedSettingsForm(this) : new SettingsForm(this);
+            _form = new SharedSettingsForm(this);
         }
 
 
@@ -499,7 +498,18 @@ namespace WGestures.App.Gui.Windows
 
         private void ReApplyConfig()
         {
-            AutoStart = _config.Get<bool>(ConfigKeys.AutoStart, AutoStart);
+            if (Environment.GetEnvironmentVariable("CROSSGESTURES_SKIP_AUTOSTART") != "1")
+            {
+                if (_config.Get<bool>(ConfigKeys.AutoStart, AutoStart)) AutoStarter.Register(Constants.AutoStartIdentifier, Application.ExecutablePath);
+                else AutoStarter.Unregister(Constants.AutoStartIdentifier);
+            }
+            MiddlePanelEnabled = _config.Get(ConfigKeys.MiddlePanelEnabled, MiddlePanelEnabled);
+            PathTrackerTriggerButton = (GestureTriggerButton)_config.Get(ConfigKeys.PathTrackerTriggerButton, (int)PathTrackerTriggerButton);
+            PathTrackerEnableWinKeyGesturing = _config.Get(ConfigKeys.EnableWindowsKeyGesturing, PathTrackerEnableWinKeyGesturing);
+            GestureVieXBtnMainColor = Color.FromArgb(_config.Get(ConfigKeys.GestureViewXBtnPathColor, GestureVieXBtnMainColor.ToArgb()));
+            GestureParserEnableRubEdges = _config.Get(ConfigKeys.GestureParserEnableRubEdges, GestureParserEnableRubEdges);
+            var pauseKeys = _config.Get<byte[]>(ConfigKeys.PauseResumeHotKey, null);
+            if (pauseKeys != null && (pauseKeys.Length == 0 || pauseKeys.Length == 8)) PauseResumeHotkey = pauseKeys.Length == 0 ? (GlobalHotKeyManager.HotKey?)null : GlobalHotKeyManager.HotKey.FromBytes(pauseKeys);
             AutoCheckForUpdate = _config.Get<bool>(ConfigKeys.AutoCheckForUpdate, AutoCheckForUpdate);
 
             //PathTrackerGestureButton = _config.Get<int>(ConfigKeys.PathTrackerGestureButton);
@@ -520,6 +530,8 @@ namespace WGestures.App.Gui.Windows
             GestureViewAlternativePathColor = Color.FromArgb(_config.Get<int>(ConfigKeys.GestureViewAlternativePathColor, GestureViewAlternativePathColor.ToArgb()));
             GestureViewMiddleBtnMainColor = Color.FromArgb(_config.Get<int>(ConfigKeys.GestureViewMiddleBtnMainColor, GestureViewMiddleBtnMainColor.ToArgb()));
 
+            GesturePathWidth = (float)_config.Get("GesturePathWidth", (double)GesturePathWidth);
+            GestureFadeDuration = _config.Get(ConfigKeys.GestureViewFadeOut, true) ? _config.Get("GestureFadeDuration", GestureFadeDuration) : 0;
             GestureParserEnableHotCorners = _config.Get(ConfigKeys.GestureParserEnableHotCorners, _parser.EnableHotCorners);
             GestureParserEnable8DirGesture = _config.Get(ConfigKeys.GestureParserEnable8DirGesture, _parser.Enable8DirGesture);
 

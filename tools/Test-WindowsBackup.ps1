@@ -47,8 +47,16 @@ with open(target, "w", encoding="utf-8", newline="\n") as stream:
     stream.write(export_portable_config(imported["config"]))
 '@
 if (-not $LinuxPortablePath) {
-    & python -c $pythonCode $repoRoot $windowsPortable $linuxPortable
-    if ($LASTEXITCODE -ne 0) { throw 'Linux portable import/export round-trip failed.' }
+    # Windows PowerShell 5.1 strips embedded quotes when forwarding native arguments.
+    # Keep Python source in a UTF-8 file so only file paths cross that boundary.
+    $pythonScript = Join-Path ([IO.Path]::GetTempPath()) ('crossgestures-portable-' + [Guid]::NewGuid().ToString('N') + '.py')
+    try {
+        [IO.File]::WriteAllText($pythonScript, $pythonCode, (New-Object Text.UTF8Encoding($false)))
+        & python $pythonScript $repoRoot $windowsPortable $linuxPortable
+        if ($LASTEXITCODE -ne 0) { throw 'Linux portable import/export round-trip failed.' }
+    } finally {
+        Remove-Item -LiteralPath $pythonScript -Force -ErrorAction SilentlyContinue
+    }
 }
 
 & $testExecutable $AppPath (Join-Path $OutputDirectory 'cross-platform-roundtrip.wgb') $linuxPortable

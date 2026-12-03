@@ -6,7 +6,7 @@ import os
 import shutil
 import tempfile
 
-from .config import create_default_config, normalize_config
+from .config import UnsupportedConfigVersion, create_default_config, normalize_config
 
 
 def config_directory():
@@ -31,6 +31,26 @@ def runtime_status_path():
     return os.path.join(runtime_directory(), "x11-status.json")
 
 
+def preserve_invalid_config(path):
+    """Keep the exact failed input before replacing it during recovery.
+
+    A unique, private file also preserves earlier recovery attempts. If the
+    original cannot be read or the copy cannot be persisted, recovery aborts.
+    """
+    descriptor, saved = tempfile.mkstemp(
+        prefix=os.path.basename(path) + ".invalid-", dir=os.path.dirname(path))
+    try:
+        with io.open(descriptor, "wb", closefd=True) as target:
+            with io.open(path, "rb") as source:
+                shutil.copyfileobj(source, target)
+            target.flush()
+            os.fsync(target.fileno())
+    except BaseException:
+        os.unlink(saved)
+        raise
+    return saved
+
+
 class ConfigStore(object):
     def __init__(self, path=None):
         self.path = path or config_path()
@@ -39,7 +59,10 @@ class ConfigStore(object):
     @staticmethod
     def _read(path):
         with io.open(path, "r", encoding="utf-8") as stream:
-            return json.load(stream)
+            value = json.load(stream)
+        if not isinstance(value, dict):
+            raise ValueError("配置根节点必须是对象")
+        return value
 
     def load(self):
         if not os.path.isdir(self.directory):
@@ -52,23 +75,29 @@ class ConfigStore(object):
             result = normalize_config(self._read(self.path))
             result["source"] = "primary"
             return result
-        except (OSError, ValueError, TypeError) as primary_error:
+        except (OSError, UnsupportedConfigVersion):
+            # Permission/I/O errors and newer formats are not corrupt data.
+            raise
+        except (ValueError, TypeError) as primary_error:
             backup_path = self.path + ".bak"
+            result = None
             if os.path.exists(backup_path):
                 try:
                     result = normalize_config(self._read(backup_path))
-                    result["warnings"].insert(
-                        0, "主配置损坏，已从备份恢复：{0}".format(primary_error))
-                    result["source"] = "backup"
-                    self.save(result["config"], create_backup=False)
-                    return result
                 except (OSError, ValueError, TypeError):
                     pass
+            saved = preserve_invalid_config(self.path)
+            if result is not None:
+                result["warnings"].insert(
+                    0, "主配置损坏，已从备份恢复；原文件保存在 {0}：{1}".format(saved, primary_error))
+                result["source"] = "backup"
+                self.save(result["config"], create_backup=False)
+                return result
             defaults = create_default_config()
             self.save(defaults, create_backup=False)
             return {
                 "config": defaults,
-                "warnings": ["配置损坏，已恢复默认值：{0}".format(primary_error)],
+                "warnings": ["配置损坏，已恢复默认值；原文件保存在 {0}：{1}".format(saved, primary_error)],
                 "source": "defaults-recovery",
             }
 
@@ -82,8 +111,10 @@ class ConfigStore(object):
                 backup_temp = self.path + ".bak.tmp"
                 shutil.copyfile(self.path, backup_temp)
                 os.replace(backup_temp, self.path + ".bak")
-            except (OSError, ValueError, TypeError):
-                pass
+            except (OSError, UnsupportedConfigVersion):
+                raise
+            except (ValueError, TypeError):
+                preserve_invalid_config(self.path)
         descriptor, temp_path = tempfile.mkstemp(
             prefix="gestures-v1.", suffix=".tmp", dir=self.directory)
         try:

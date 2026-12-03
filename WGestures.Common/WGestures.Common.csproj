@@ -65,6 +65,7 @@
     <Compile Include="DetailedDebugListener.cs" />
     <Compile Include="NumberUtil.cs" />
     <Compile Include="OsSpecific\Windows\AutoStarter.cs" />
+    <Compile Include="OsSpecific\Windows\RuntimeCapabilities.cs" />
     <Compile Include="OsSpecific\Windows\CanvasForm.cs" />
     <Compile Include="OsSpecific\Windows\CanvasWindow.cs" />
     <Compile Include="OsSpecific\Windows\ClipboardMonitor.cs" />

@@ -21,6 +21,10 @@ SINGLE_DIRECTION_TOLERANCE = 35.0
 SINGLE_DIRECTION_MIN_STRAIGHTNESS = 0.80
 
 
+class UnsupportedConfigVersion(ValueError):
+    """A valid document for another version must never be reset as corruption."""
+
+
 def _single_direction_movement_allowed(gesture, movement):
     """Keep curved multi-stroke paths from degrading to a straight gesture."""
     if len(gesture.get("directions", [])) != 1:
@@ -93,8 +97,9 @@ def _normalize_action(raw, seen_ids, warnings):
         accelerator = str(raw.get("accelerator") or "").strip()
         try:
             normalized_accelerator = normalize_accelerator(accelerator)
-        except ValueError:
-            normalized_accelerator = accelerator
+        except ValueError as error:
+            warnings.append("已忽略快捷键无效的动作 {0}：{1}".format(action_id, error))
+            return None
         if action_id == "smart-copy" and normalized_accelerator == "<Control>c":
             action_type = "CopyAction"
         elif action_id == "smart-paste" and normalized_accelerator == "<Control>v":
@@ -175,7 +180,7 @@ def _normalize_profile(raw, action_ids, fallback_id, warnings):
 def normalize_config(raw):
     source = raw if isinstance(raw, dict) else create_default_config()
     if source.get("schemaVersion") != SCHEMA_VERSION:
-        raise ValueError("Unsupported configuration schema: {0}".format(
+        raise UnsupportedConfigVersion("Unsupported configuration schema: {0}".format(
             source.get("schemaVersion")))
     warnings = []
     action_ids = set()

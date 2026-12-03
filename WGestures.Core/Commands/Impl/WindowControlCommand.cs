@@ -25,19 +25,13 @@ namespace WGestures.Core.Commands.Impl
 
         public override void Execute()
         {
-            // The tracker freezes WinId before the trail overlay is shown.  Looking
-            // the window up again here can select CrossGestures' own topmost layered
-            // canvas instead of the application beneath it, which made every window
-            // action (most visibly toggle-always-on-top) appear to do nothing.
-            var targetWindow = Context == null ? IntPtr.Zero : Context.WinId;
-            if (targetWindow == IntPtr.Zero && Context != null)
-            {
-                targetWindow = Native.WindowFromPoint(new Native.POINT
-                {
-                    x = Context.StartPoint.X,
-                    y = Context.StartPoint.Y
-                });
-            }
+            if (Context == null) return;
+            var targetWindow = Context.WindowControlTarget ?? Context.WinId;
+            if (targetWindow == IntPtr.Zero) return;
+            if (Context.WindowControlTarget.HasValue &&
+                (Context.WindowControlTargetProcessId == 0 ||
+                 Native.GetProcessIdByWindowHandle(targetWindow) != Context.WindowControlTargetProcessId))
+                return; // The captured window closed or its handle now belongs to another process.
 
             Trace.WriteLine("CrossGestures window command: operation=" +
                             ChangeWindowStateTo + ", target=0x" +
@@ -76,13 +70,11 @@ namespace WGestures.Core.Commands.Impl
                         {
                             winToControl = rootWin;
                         }
-                        else //如果窗口都不响应， 考虑回滚为处理活动窗口
+                        else
                         {
-                            var fgWin = Native.GetForegroundWindow();
-                            if (fgWin == win) return;
-
-                            win = fgWin;
-                            continue;
+                            // A target that cannot maximize must not redirect the
+                            // gesture to whichever unrelated window has focus now.
+                            return;
                         }
 
                         var wp = new User32.WINDOWPLACEMENT();
@@ -128,19 +120,8 @@ namespace WGestures.Core.Commands.Impl
                                         ", requested=" + makeTopMost +
                                         ", success=" + changed +
                                         ", win32Error=" + Marshal.GetLastWin32Error());
-                        if (!changed)
-                        {
-                            // Some framework windows expose a child/owner root that
-                            // rejects SetWindowPos.  The foreground target captured at
-                            // mouse-down is the safest bounded fallback.
-                            var foreground = Native.GetForegroundWindow();
-                            if (foreground != IntPtr.Zero && foreground != rootWin)
-                                User32.SetWindowPos(foreground,
-                                    makeTopMost ? new IntPtr(-1) : new IntPtr(-2),
-                                    0, 0, 0, 0,
-                                    User32.SWP.SWP_NOMOVE | User32.SWP.SWP_NOSIZE |
-                                    User32.SWP.SWP_NOACTIVATE);
-                        }
+                        // Failure is local to this captured target. Never apply
+                        // its requested state to the current foreground window.
                         goto end;
                 }
                 break;

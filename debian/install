@@ -12,6 +12,11 @@ packaging/wgestures.desktop usr/share/applications/
 packaging/wgestures-autostart.desktop etc/xdg/autostart/
 linux/main.py usr/lib/wgestures/
 linux/wgestures/*.py usr/lib/wgestures/wgestures/
+gnome-extension/defaults/panel-skins.json usr/lib/wgestures/defaults/
 README.ubuntu.md usr/share/doc/wgestures/
 settings-ui/* usr/lib/wgestures/settings-ui/
 branding/icons/hicolor usr/share/icons/
+
+packaging/linux/70-crossgestures-input.rules usr/share/wgestures/packaging/linux/
+tools/install-device-access.sh usr/share/wgestures/tools/
+tools/uninstall-device-access.sh usr/share/wgestures/tools/

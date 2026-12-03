@@ -16,7 +16,8 @@ try:
     import gi  # noqa: F401
     from gi.repository import Gio
     from wgestures import panel_ui
-    from wgestures.panel import PanelStore
+    from wgestures.panel import (PanelStore, create_default_panel, panel_page, panel_slots,
+                                 add_panel_page, remove_panel_page, select_panel_page)
     from wgestures.panel_ui import (FALLBACK_ICON_NAMES, PanelItemDialog,
                                     QuickPanel, _configure_modal_child,
                                     _cached_gicon, _icon_widget,
@@ -204,7 +205,7 @@ class PanelLaunchTests(unittest.TestCase):
             self.skipTest("no X display available for a real quick panel")
         store = PanelStore(os.path.join(self.directory, "fixed-grid-panel.json"))
         config = store.load()["config"]
-        config["slots"][0] = {
+        panel_slots(config)[0] = {
             "id": "long-name", "type": "url",
             "label": "android studio " * 20,
             "target": "https://example.com",
@@ -222,12 +223,55 @@ class PanelLaunchTests(unittest.TestCase):
             self.assertEqual(len(widths), 4)
             self.assertEqual(len(set(widths)), 1)
 
-            config["slots"][0]["label"] = "A"
+            panel_slots(config)[0]["label"] = "A"
             store.save(config)
             panel.show_at(400, 300)
             while panel_ui.Gtk.events_pending():
                 panel_ui.Gtk.main_iteration()
             self.assertEqual(panel.get_size(), long_size)
+        finally:
+            panel.destroy()
+
+    def test_tile_names_use_two_small_lines_without_clipping_or_resizing_columns(self):
+        from gi.repository import Gdk, Gtk
+
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no display available for real text layout")
+        names = ["Antigravity", "Visual Studio Code", "文件资源管理器",
+                 "VeryLongSoftwareNameWithoutSpaces" * 4]
+        panel = QuickPanel()
+        panel.store = PanelStore(os.path.join(self.directory, "wrapped-labels.json"))
+        config = panel.store.load()["config"]
+        for index, name in enumerate(names):
+            panel_slots(config)[index] = {"id": str(index), "type": "application",
+                                      "label": name, "target": "/usr/bin/true"}
+        panel.store.save(config)
+        try:
+            panel.show_at(400, 300)
+            while Gtk.events_pending():
+                Gtk.main_iteration()
+            widths, heights = set(), set()
+            for index, name in enumerate(names):
+                tile = panel._grid.get_child_at(index, 0)
+                icon, label = tile.get_child().get_children()
+                layout = label.get_layout()
+                widths.add(tile.get_allocated_width())
+                heights.add(tile.get_allocated_height())
+                self.assertLessEqual(layout.get_line_count(), 2)
+                text_width, text_height = layout.get_pixel_size()
+                self.assertLessEqual(text_width, label.get_allocated_width())
+                self.assertLessEqual(text_height, label.get_allocated_height())
+                self.assertGreaterEqual(label.get_allocation().y,
+                                        icon.get_allocation().y + icon.get_allocated_height())
+                self.assertIn(name, tile.get_tooltip_text())
+                if index < 3:
+                    self.assertFalse(layout.is_ellipsized(), name)
+                else:
+                    self.assertEqual(layout.get_line_count(), 2)
+                    self.assertTrue(layout.is_ellipsized())
+            self.assertEqual(len(widths), 1)
+            self.assertEqual(len(heights), 1)
+            self.assertLessEqual(next(iter(widths)), panel._tile_width)
         finally:
             panel.destroy()
 
@@ -247,9 +291,9 @@ class PanelLaunchTests(unittest.TestCase):
         try:
             previous_height = 0
             for count in range(17):
-                config = {"schemaVersion": 1, "slots": [None] * 16}
+                config = create_default_panel()
                 for index in range(count):
-                    config["slots"][index] = {"id": str(index), "type": "url",
+                    panel_slots(config)[index] = {"id": str(index), "type": "url",
                         "label": "中文 Long label " * 10, "target": "https://example.com"}
                 store.save(config)
                 panel.show_at(99999, 99999)
@@ -263,11 +307,11 @@ class PanelLaunchTests(unittest.TestCase):
                 self.assertLessEqual(x + panel.get_size().width, area.x + area.width)
                 self.assertLessEqual(y + panel.get_size().height, area.y + area.height)
             sparse = [None] * 16
-            sparse[15] = store.load()["config"]["slots"][15]
+            sparse[15] = panel_slots(store.load()["config"])[15]
             self.assertEqual(visible_panel_rows(sparse), 4)
             store.save({"schemaVersion": 1, "slots": sparse})
             panel.show_at(0, 0)
-            self.assertEqual(panel.config["slots"], sparse)
+            self.assertEqual(panel_slots(panel.config), sparse)
             store.save({"schemaVersion": 1, "slots": [None] * 16})
             panel.show_at(0, 0)
             settle()
@@ -279,7 +323,246 @@ class PanelLaunchTests(unittest.TestCase):
             panel._toggle_expanded(None)
             settle()
             self.assertEqual(panel.get_size(), compact)
-            self.assertEqual(store.load()["config"]["slots"], [None] * 16)
+            self.assertEqual(panel_slots(store.load()["config"]), [None] * 16)
+        finally:
+            panel.destroy()
+
+    def test_default_expansion_applies_on_open_and_preserves_manual_toggle_while_visible(self):
+        from gi.repository import Gdk, Gtk
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no display available for panel expansion")
+        selected = [False]
+        panel = QuickPanel(get_default_expanded=lambda: selected[0])
+        panel.store = PanelStore(os.path.join(self.directory, "default-expanded.json"))
+        panel.store.save({"schemaVersion": 1, "slots": [None] * 16})
+        original = Path(panel.store.path).read_bytes()
+
+        def rows(expected):
+            while Gtk.events_pending():
+                Gtk.main_iteration()
+            self.assertTrue(panel.get_visible())
+            self.assertEqual(len(panel._grid.get_children()), expected * 4)
+
+        try:
+            panel.show_at(400, 300)
+            rows(1)
+            panel._toggle_expanded(None)
+            rows(4)
+            panel.refresh_layout()
+            rows(4)
+            panel.close_panel()
+            panel.show_at(400, 300)
+            rows(1)
+            selected[0] = True
+            panel.refresh_layout()
+            rows(1)  # A changed default applies only to the next opening.
+            panel.close_panel()
+            panel.show_at(400, 300)
+            rows(4)
+            panel._toggle_expanded(None)
+            rows(1)
+            panel.refresh_layout()
+            panel.refresh_appearance()
+            rows(1)
+            panel.close_panel()
+            panel.show_at(400, 300)
+            rows(4)
+            selected[0] = False
+            panel.close_panel()
+            panel.show_at(400, 300)
+            rows(1)
+            self.assertEqual(Path(panel.store.path).read_bytes(), original)
+        finally:
+            panel.destroy()
+
+    def test_pages_navigate_persist_and_keep_current_expansion(self):
+        from gi.repository import Gdk, Gtk
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no display available for panel pages")
+        store = PanelStore(os.path.join(self.directory, "pages.json"))
+        panel = QuickPanel(get_default_expanded=lambda: True)
+        panel.store = store
+        try:
+            panel.show_at(400, 300)
+            first_id = panel_page(panel.config)["id"]
+            self.assertFalse(panel._page_previous.get_sensitive())
+            self.assertFalse(panel._page_next.get_sensitive())
+            self.assertFalse(panel._page_delete.get_sensitive())
+            panel._toggle_expanded(None)
+            self.assertFalse(panel._expanded)
+            panel._add_page()
+            second_id = panel_page(panel.config)["id"]
+            self.assertNotEqual(first_id, second_id)
+            self.assertEqual(panel_slots(panel.config), [None] * 16)
+            self.assertEqual(panel._page_label.get_text(), "2 / 2")
+            self.assertFalse(panel._expanded)
+            self.assertEqual(len(panel._grid.get_children()), 4)
+            panel._change_page(1)  # Last page does not wrap.
+            self.assertEqual(panel_page(panel.config)["id"], second_id)
+            panel._editing = True
+            panel._change_page(-1)
+            panel._scroll_pages(None, type("Scroll", (), {"direction": Gdk.ScrollDirection.UP})())
+            self.assertEqual(panel_page(panel.config)["id"], second_id)
+            panel._editing = False
+            panel._scroll_pages(None, type("Scroll", (), {"direction": Gdk.ScrollDirection.UP})())
+            self.assertEqual(panel_page(panel.config)["id"], first_id)
+            panel._change_page(-1)
+            self.assertEqual(panel_page(panel.config)["id"], first_id)
+            panel._change_page(1)
+            panel.close_panel()
+            panel.show_at(400, 300)
+            self.assertEqual(panel_page(panel.config)["id"], second_id)
+            self.assertTrue(panel._expanded)
+            self.assertEqual(len(panel._grid.get_children()), 16)
+            # A fresh process/model sees the last selected page too.
+            self.assertEqual(panel_page(PanelStore(store.path).load()["config"])["id"], second_id)
+            before = Path(store.path).read_bytes()
+            with mock.patch.object(Gtk.Dialog, "run", return_value=Gtk.ResponseType.CANCEL):
+                panel._delete_page()
+            self.assertEqual(Path(store.path).read_bytes(), before)
+            with mock.patch.object(Gtk.Dialog, "run", return_value=Gtk.ResponseType.OK):
+                panel._delete_page()
+            self.assertEqual(panel_page(panel.config)["id"], first_id)
+            self.assertEqual(len(panel.config["pages"]), 1)
+            self.assertFalse(panel._page_delete.get_sensitive())
+            panel._delete_page()
+            self.assertEqual(len(store.load()["config"]["pages"]), 1)
+        finally:
+            panel.destroy()
+
+    def test_page_drop_and_delete_preserve_other_pages_and_reject_deleted_target(self):
+        from gi.repository import Gdk
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no display available for panel pages")
+        store = PanelStore(os.path.join(self.directory, "page-edits.json"))
+        panel = QuickPanel()
+        panel.store = store
+        try:
+            panel.show_at(400, 300)
+            first_id = panel_page(panel.config)["id"]
+            external = store.load()["config"]
+            second_id = add_panel_page(external)["id"]
+            sentinel = {"id": "external", "type": "url", "label": "Other page",
+                        "target": "https://example.com/other"}
+            panel_slots(external, second_id)[0] = sentinel
+            store.save(external)
+            panel._apply_drop(0, ["https://example.com/first"], page_id=first_id)
+            saved = store.load()["config"]
+            self.assertEqual(panel_slots(saved, second_id)[0], sentinel)
+            self.assertEqual(panel_slots(saved, first_id)[0]["target"], "https://example.com/first")
+            panel._delete(0, first_id)
+            saved = store.load()["config"]
+            self.assertIsNone(panel_slots(saved, first_id)[0])
+            self.assertEqual(panel_slots(saved, second_id)[0], sentinel)
+            remove_panel_page(saved, first_id)
+            store.save(saved)
+            before = Path(store.path).read_bytes()
+            with mock.patch.object(panel, "_error") as error:
+                panel._apply_drop(0, ["https://example.com/wrong"], page_id=first_id)
+                panel._delete(0, first_id)
+                panel._editing = True  # A menu target may disappear before activation.
+                panel._edit(0, page_id=first_id)
+                self.assertFalse(panel.editing)
+                self.assertEqual(error.call_count, 3)
+            self.assertEqual(Path(store.path).read_bytes(), before)
+        finally:
+            panel.destroy()
+
+    def test_external_editor_captures_page_and_reloads_before_save(self):
+        from gi.repository import Gtk
+        store = PanelStore(os.path.join(self.directory, "external-page-editor.json"))
+        config = store.load()["config"]
+        first_id = panel_page(config)["id"]
+        second_id = add_panel_page(config)["id"]
+        store.save(config)
+        result = {"id": "edited", "type": "url", "label": "Edited",
+                  "target": "https://example.com/edited"}
+
+        def change_other_page():
+            current = store.load()["config"]
+            panel_slots(current, second_id)[3] = dict(result, id="other")
+            select_panel_page(current, second_id)
+            store.save(current)
+            return Gtk.ResponseType.OK
+
+        dialog = mock.Mock()
+        dialog.run.side_effect = change_other_page
+        dialog.result_item.return_value = result
+        with mock.patch.object(panel_ui, "PanelStore", return_value=store), \
+                mock.patch.object(panel_ui, "PanelItemDialog", return_value=dialog):
+            panel_ui.edit_panel_slot(0, page_id=first_id)
+        saved = store.load()["config"]
+        self.assertEqual(panel_slots(saved, first_id)[0], result)
+        self.assertEqual(panel_slots(saved, second_id)[3]["id"], "other")
+        self.assertEqual(saved["activePageId"], second_id)
+
+        def remove_target_page():
+            current = store.load()["config"]
+            remove_panel_page(current, first_id)
+            store.save(current)
+            return Gtk.ResponseType.REJECT
+
+        dialog.run.side_effect = remove_target_page
+        with mock.patch.object(panel_ui, "PanelStore", return_value=store), \
+                mock.patch.object(panel_ui, "PanelItemDialog", return_value=dialog):
+            with self.assertRaises(ValueError):
+                panel_ui.edit_panel_slot(0, page_id=first_id)
+        self.assertEqual(panel_slots(store.load()["config"], second_id)[3]["id"], "other")
+
+    def test_scale_updates_open_panel_proportionally_and_fits_full_grid_to_workarea(self):
+        from gi.repository import Gdk, Gtk
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no display available for panel scaling")
+        selected = [50]
+        panel = QuickPanel(get_scale=lambda: selected[0])
+        panel.store = PanelStore(os.path.join(self.directory, "scaled-panel.json"))
+        config = panel.store.load()["config"]
+        for index in range(16):
+            panel_slots(config)[index] = {"id": str(index), "type": "application",
+                "label": "文件资源管理器" if index % 2 else "Visual Studio Code",
+                "target": "/usr/bin/true"}
+        panel.store.save(config)
+        original = Path(panel.store.path).read_bytes()
+
+        def settle():
+            deadline = time.monotonic() + 0.08
+            while time.monotonic() < deadline:
+                while Gtk.events_pending(): Gtk.main_iteration()
+                time.sleep(0.002)
+
+        try:
+            panel.show_at(99999, 99999)
+            settle()
+            previous_width, previous_icon = 0, 0
+            for percent in (50, 75, 100, 125, 200):
+                selected[0] = percent
+                panel.refresh_layout()
+                settle()
+                self.assertTrue(panel.get_visible())
+                self.assertTrue(panel._has_keyboard_focus())
+                area = panel.get_display().get_monitor_at_point(0, 0).get_workarea()
+                x, y = panel.get_position()
+                width, height = panel.get_size()
+                self.assertGreaterEqual(x, area.x)
+                self.assertGreaterEqual(y, area.y)
+                self.assertLessEqual(x + width, area.x + area.width)
+                self.assertLessEqual(y + height, area.y + area.height)
+                self.assertGreaterEqual(width, previous_width)
+                self.assertGreaterEqual(panel._icon_size, previous_icon)
+                previous_width, previous_icon = width, panel._icon_size
+                self.assertEqual(len(panel._grid.get_children()), 16)
+                for tile in panel._grid.get_children():
+                    icon, label = tile.get_child().get_children()
+                    self.assertLessEqual(label.get_layout().get_pixel_size()[1],
+                                         label.get_allocated_height())
+                    self.assertGreaterEqual(label.get_allocation().y,
+                                            icon.get_allocation().y + icon.get_allocated_height())
+                self.assertEqual(Path(panel.store.path).read_bytes(), original)
+            self.assertEqual(selected[0], 200)  # Screen fit never changes saved intent.
+            selected[0] = 100
+            panel.refresh_layout()
+            settle()
+            self.assertEqual(panel._layout_factor, 1.0)
         finally:
             panel.destroy()
 
@@ -386,13 +669,13 @@ class PanelLaunchTests(unittest.TestCase):
             self.assertIs(panel.get_child(), original_grid)
 
             changed = store.load()["config"]
-            changed["slots"][0] = {
+            panel_slots(changed)[0] = {
                 "id": "marker", "label": "M", "type": "url",
                 "target": "https://example.com",
             }
             store.save(changed)
             panel.show_at(60, 60)
-            self.assertEqual(panel.config["slots"][0]["label"], "M")
+            self.assertEqual(panel_slots(panel.config)[0]["label"], "M")
             self.assertIsNot(panel.get_child(), original_grid)
         finally:
             panel.destroy()
@@ -533,6 +816,16 @@ class PanelLaunchTests(unittest.TestCase):
                 connection.ungrab_keyboard(X.CurrentTime)
                 connection.sync()
                 settle()
+                if _cycle:
+                    # Pointer motion must not decide whether Escape works.
+                    xtest.fake_input(connection, X.MotionNotify, x=1, y=1)
+                    connection.sync()
+                    settle()
+                    if _cycle == 2:
+                        x, y = panel.get_position()
+                        xtest.fake_input(connection, X.MotionNotify, x=x + 20, y=y + 20)
+                        connection.sync()
+                        settle()
                 key = connection.keysym_to_keycode(XK.string_to_keysym("Escape"))
                 xtest.fake_input(connection, X.KeyPress, key)
                 xtest.fake_input(connection, X.KeyRelease, key)
@@ -545,6 +838,47 @@ class PanelLaunchTests(unittest.TestCase):
             connection.close()
             panel.destroy()
             fixture.destroy()
+
+    def test_closing_panel_does_not_steal_focus_from_another_window(self):
+        from gi.repository import Gdk, Gtk
+        from Xlib import X, display
+
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no X display")
+        previous, other = Gtk.Window(), Gtk.Window()
+        previous.show_all()
+        other.show_all()
+        panel = QuickPanel()
+        panel.store = PanelStore(os.path.join(self.directory, "focus-panel.json"))
+        connection = display.Display()
+
+        def settle():
+            deadline = time.monotonic() + 0.08
+            while time.monotonic() < deadline:
+                while Gtk.events_pending():
+                    Gtk.main_iteration()
+                time.sleep(0.005)
+
+        try:
+            Gdk.Display.get_default().sync()
+            settle()
+            original = connection.create_resource_object("window", previous.get_window().get_xid())
+            destination = connection.create_resource_object("window", other.get_window().get_xid())
+            original.set_input_focus(X.RevertToParent, X.CurrentTime)
+            connection.sync()
+            panel.show_at(300, 300)
+            settle()
+            self.assertEqual(connection.get_input_focus().focus.id, panel.get_window().get_xid())
+            destination.set_input_focus(X.RevertToParent, X.CurrentTime)
+            connection.sync()
+            settle()
+            self.assertFalse(panel.get_visible())
+            self.assertEqual(connection.get_input_focus().focus.id, destination.id)
+        finally:
+            connection.close()
+            panel.destroy()
+            previous.destroy()
+            other.destroy()
 
     def test_icon_lookup_is_cached_per_target(self):
         folder = os.path.join(self.directory, "icon-cache")
@@ -649,7 +983,7 @@ class PanelLaunchTests(unittest.TestCase):
             return
         store = PanelStore(os.path.join(self.directory, "panel-favicon.json"))
         config = store.load()["config"]
-        config["slots"][0] = {
+        panel_slots(config)[0] = {
             "id": "url", "label": "URL", "type": "url",
             "target": "https://missing.example/",
         }
@@ -707,18 +1041,18 @@ class PanelLaunchTests(unittest.TestCase):
                 Gio.File.new_for_path(dropped_folder).get_uri(),
                 "https://example.com/",
             ], desktop_lookup=lambda _desktop_id: True)
-            slots = store.load()["config"]["slots"]
+            slots = panel_slots(store.load()["config"])
             self.assertEqual(slots[2]["type"], "file")
             self.assertEqual(slots[3]["type"], "folder")
             self.assertEqual(slots[4]["type"], "url")
 
-            occupied = store.load()["config"]["slots"]
+            occupied = panel_slots(store.load()["config"])
             panel._apply_drop(2, [dropped_file],
                               desktop_lookup=lambda _desktop_id: True)
-            self.assertEqual(store.load()["config"]["slots"], occupied)
+            self.assertEqual(panel_slots(store.load()["config"]), occupied)
 
             labels = [slot["label"] if slot else None
-                      for slot in store.load()["config"]["slots"]]
+                      for slot in panel_slots(store.load()["config"])]
             self.assertEqual(labels[2], "dropped.txt")
         finally:
             panel.destroy()
@@ -763,7 +1097,7 @@ class PanelLaunchTests(unittest.TestCase):
             def __init__(self):
                 self.edits = []
 
-            def _edit(self, index, item_type=None):
+            def _edit(self, index, item_type=None, page_id=None):
                 self.edits.append((index, item_type))
 
             def _menu_deactivated(self, _menu):

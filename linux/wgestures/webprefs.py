@@ -36,7 +36,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
         Gtk.ApplicationWindow.__init__(self, application=application, title="CrossGestures 设置")
         set_window_icon(self)
         self.set_default_size(1050, 780)
-        self.set_size_request(640, 500)
+        self.set_size_request(660, 540)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.service = SettingsService()
         self.entry_uri = Gio.File.new_for_path(os.path.join(ui_directory(), "index.html")).get_uri()
@@ -96,13 +96,6 @@ class SettingsWindow(Gtk.ApplicationWindow):
             return self.service.snapshot()
         if method == "recognize":
             return self.service.recognize(params.get("points"))
-        if method == "legacy":
-            # Kept for old imported middle-button gestures and legacy import selection.
-            from .prefs import PreferencesWindow
-            window = PreferencesWindow(self.get_application())
-            window.set_transient_for(self)
-            window.show_all()
-            return None
         if method in ("export", "importPreview"):
             save = method == "export"
             dialog = Gtk.FileChooserDialog(title="导出配置" if save else "导入配置", transient_for=self,

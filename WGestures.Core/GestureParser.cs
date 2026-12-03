@@ -187,7 +187,7 @@ namespace WGestures.Core
                             dir = Get8DirectionDir(vector);
                             if (dir != last)
                             {
-                                if (GetAngle(new Point(_firstStrokeEndPoint.X - args.Context.StartPoint.X, _firstStrokeEndPoint.Y - args.Context.StartPoint.X),
+                                if (GetAngle(new Point(_firstStrokeEndPoint.X - args.Context.StartPoint.X, _firstStrokeEndPoint.Y - args.Context.StartPoint.Y),
                                     new Point(args.Location.X - _firstStrokeEndPoint.X, args.Location.Y - _firstStrokeEndPoint.Y)) < 36f)
                                 {
                                     dir = last;

@@ -56,7 +56,11 @@ namespace WGestures.Core
             {
                 try
                 {
-                    context.ActivateTargetWindow();
+                    // Window APIs operate directly on their separately captured
+                    // pointer target. Activating WinId here could focus another app.
+                    if (!(Command is Commands.Impl.WindowControlCommand) ||
+                        !context.WindowControlTarget.HasValue)
+                        context.ActivateTargetWindow();
                     Command.Execute();
                     // Do not trim the process working set after every gesture.
                     // That pages out the persistent quick-panel controls and icon

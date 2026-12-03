@@ -6,3 +6,5 @@
 select{appearance:none;-webkit-appearance:none;padding-right:32px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='m2 2 4 4 4-4' fill='none' stroke='%23737079' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 11px center}
 input[type=number]{appearance:textfield;-moz-appearance:textfield}input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
 .draw-pad{margin-top:8px}
+.scale-control{display:flex;align-items:center;gap:8px}.scale-control input[type=range]{width:130px;margin:0;accent-color:var(--accent)}.scale-control input[type=number]{width:64px}.scale-control input[type=number]:invalid{border-color:#b52b25}
+@media(max-width:660px){.scale-control input[type=range]{width:112px}}

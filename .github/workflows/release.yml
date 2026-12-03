@@ -11,13 +11,43 @@ on:
       tag:
         description: Existing Git tag to publish
         required: true
-        default: v2.2.1
+        default: v2.2.3
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  guard:
+    runs-on: ubuntu-24.04
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
+    steps:
+      - name: Skip tags that already have a release
+        id: release
+        uses: actions/github-script@v7
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        with:
+          script: |
+            const tag = process.env.RELEASE_TAG;
+            try {
+              const { data } = await github.rest.repos.getReleaseByTag({
+                ...context.repo, tag,
+              });
+              core.notice(`Release ${tag} already exists; preserving its assets: ${data.html_url}`);
+              core.setOutput('publish', 'false');
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              core.setOutput('publish', 'true');
+            }
+
   windows:
+    needs: guard
+    if: needs.guard.outputs.publish == 'true'
     runs-on: windows-2022
     steps:
       - name: Check out tagged source
@@ -44,6 +74,7 @@ jobs:
           msbuild WGestures.sln /t:Rebuild /m /v:minimal `
             '/p:Configuration=Release' '/p:Platform=Any CPU' `
             "/p:FrameworkPathOverride=$framework"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows application build failed.' }
           ./tools/Test-WindowsBuild.ps1
 
       - name: Optionally sign Windows application
@@ -67,8 +98,9 @@ jobs:
             /tr http://timestamp.digicert.com /f $certificate `
             /p $env:WINDOWS_CERTIFICATE_PASSWORD `
             'WGestures.App\bin\Release\CrossGestures.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'Windows application signing failed.' }
 
-      - name: Build and optionally sign EXE installer
+      - name: Build and optionally sign offline x64 EXE installer
         shell: pwsh
         env:
           WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
@@ -76,8 +108,22 @@ jobs:
         run: |
           nuget install Tools.InnoSetup -Version 6.4.3 `
             -OutputDirectory build\tools -ConfigFile NuGet.Config -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup restore failed.' }
+          # Match build-windows.ps1's x64 prerequisite and installer parameters.
+          $runtimeDirectory = Join-Path $PWD 'build\tools\webview2'
+          New-Item -ItemType Directory -Force -Path $runtimeDirectory | Out-Null
+          $runtime = Join-Path $runtimeDirectory 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
+          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124701' -OutFile $runtime
+          $signature = Get-AuthenticodeSignature -LiteralPath $runtime
+          if ((Get-Item $runtime).Length -lt 50MB -or $signature.Status -ne 'Valid' -or
+              $null -eq $signature.SignerCertificate -or
+              $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(?:,|$)') {
+            throw 'The full offline WebView2 prerequisite must have a valid Microsoft signature.'
+          }
           & '.\build\tools\Tools.InnoSetup.6.4.3\tools\ISCC.exe' `
+            '/DTargetArchitecture=x64' "/DWebView2X64Installer=$runtime" `
             '.\packaging\windows\CrossGestures.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Offline Windows installer build failed.' }
           $installer = Get-ChildItem build\windows\CrossGestures-*-Windows-Setup.exe |
             Select-Object -First 1
           ./tools/Test-WindowsBuild.ps1 -InstallerPath $installer.FullName
@@ -89,6 +135,7 @@ jobs:
             & $signtool.FullName sign /fd SHA256 /td SHA256 `
               /tr http://timestamp.digicert.com /f $certificate `
               /p $env:WINDOWS_CERTIFICATE_PASSWORD $installer.FullName
+            if ($LASTEXITCODE -ne 0) { throw 'Windows installer signing failed.' }
           }
 
       - name: Upload Windows release asset
@@ -99,7 +146,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: windows
+    needs: [guard, windows]
+    if: needs.guard.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Check out tagged source
@@ -112,8 +160,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential debhelper libglib2.0-bin lintian nodejs npm \
-            python3 python3-cairo python3-gi python3-gi-cairo python3-xlib \
-            gir1.2-gtk-3.0 zip
+            python3 python3-evdev python3-cairo python3-gi python3-gi-cairo python3-xlib \
+            gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gjs dbus-x11 openbox xvfb xauth fonts-noto-cjk zip
 
       - name: Download Windows release asset
         uses: actions/download-artifact@v4
@@ -124,7 +172,13 @@ jobs:
       - name: Run checks and tests
         run: |
           make -f Makefile.ubuntu check
-          make -f Makefile.ubuntu test
+          xvfb-run -a dbus-run-session -- sh -ec '
+            openbox > /tmp/crossgestures-openbox.log 2>&1 &
+            wm_pid=$!
+            trap "kill $wm_pid 2>/dev/null || true" EXIT
+            sleep 1
+            GSETTINGS_BACKEND=memory make -f Makefile.ubuntu test
+          '
 
       - name: Build and inspect Debian package
         run: |
@@ -145,21 +199,29 @@ jobs:
           windows_package="$(find build/windows -name 'CrossGestures-*-Windows-Setup.exe' -print -quit)"
           windows_name="$(basename "$windows_package")"
           windows_sha256="$(sha256sum "$windows_package" | cut -d ' ' -f 1)"
-          notes="$(printf '%s\n\n%s\n%s\n%s\n\n%s\n%s\n\n%s\n%s\n\n%s\n%s\n\n%s' \
-            "CrossGestures $RELEASE_TAG 统一设置界面更新。" \
-            '- Ubuntu 和 Windows 10/11 共用本地设置界面、字体和手势/应用编辑页面'  \
-            '- 增加导入预览、冲突校验和并发编辑保护，保留原生高级设置入口' \
-            '- 修复小数轨迹宽度保存、起始停留超时和版本升级后快捷面板配置迁移' \
+          # A manually uploaded release may have appeared while builds ran.
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; leaving its assets unchanged."
+            exit 0
+          fi
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          printf '%s\n' \
+            "CrossGestures $RELEASE_TAG" '' \
+            '- Windows 与 Linux 使用同一套设置页面、字体和手势编辑器，不再退回旧设置界面。' \
+            '- 中键面板支持多页面、皮肤、缩放和默认展开状态；旧面板配置自动迁移。' \
+            '- Windows x64 安装包内置完整 WebView2 运行库，可离线安装。' \
+            '- 导入预览、冲突校验、并发编辑保护及 Windows 高级动作均在统一设置页操作。' '' \
             "Linux 安装：\`sudo apt install ./$package_name\`" \
-            'Linux 首次运行：`wgestures --diagnose`，然后执行 `wgestures --enable`；卸载：`wgestures --disable && sudo apt purge wgestures`。' \
-            "Windows 安装：运行 \`$windows_name\` 并同意一次 UAC（需要 .NET Framework 4.8）；卸载：运行 \`%ProgramFiles%\\CrossGestures\\unins000.exe\`。" \
-            'Windows 安装到 Program Files，并使用最高权限登录任务覆盖 Codex 和管理员终端；升级会保留用户手势配置。' \
+            'Linux 首次运行：`wgestures --diagnose`，然后执行 `wgestures --enable`。' '' \
+            "Windows 10/11 x64：运行 \`$windows_name\` 并同意 UAC；需要 .NET Framework 4.8。" \
+            '升级保留用户手势和面板配置。' '' \
             "Linux SHA-256: \`$sha256\`" \
-            "Windows SHA-256: \`$windows_sha256\`" \
-            '验证：Linux Python/JavaScript 测试与 Debian 打包检查通过；Windows Debug/Release 构建、安装包检查、短按右键回放及 1000 次移动队列合并验证通过。')"
+            "Windows SHA-256: \`$windows_sha256\`" '' \
+            '验证：Linux Python/JavaScript 测试与 Debian 包检查；Windows Release 构建及安装包检查。' \
+            > "$notes_file"
           gh release create "$RELEASE_TAG" "$package" "$windows_package" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --latest \
             --title "CrossGestures $RELEASE_TAG" \
-            --notes "$notes"
+            --notes-file "$notes_file"

@@ -21,7 +21,8 @@ from .storage import ConfigStore
 
 MATCHERS = ("wmClass", "desktopId", "gtkApplicationId", "sandboxedAppId")
 NUMBERS = {"direction-mode": (4, 8), "start-threshold": (2, 100),
-           "segment-threshold": (2, 200), "path-width": (1, 24), "fade-duration": (0, 3000)}
+           "segment-threshold": (2, 200), "path-width": (1, 24), "fade-duration": (0, 3000),
+           "panel-scale": (50, 200)}
 
 
 class SettingsService(object):
@@ -65,12 +66,17 @@ class SettingsService(object):
             for gesture in profile["gestures"]:
                 gesture["action"] = copy.deepcopy(actions[gesture["actionId"]])
                 if gesture["action"]["type"] == "ShortcutAction":
-                    gesture["action"]["accelerator"] = display_accelerator(gesture["action"]["accelerator"])
+                    try:
+                        gesture["action"]["accelerator"] = display_accelerator(gesture["action"]["accelerator"])
+                    except ValueError:
+                        # Keep the editor usable for an invalid legacy value;
+                        # normal import/save paths reject it before persistence.
+                        pass
                 gesture["editable"] = gesture["button"] != "middle"
         return {"platform": "Ubuntu / Linux", "version": __version__, "revision": self._revision(config),
                 "settings": self._values(), "profiles": profiles,
                 "capabilities": {"actions": list(ACTION_TYPES), "operations": list(WINDOW_OPERATIONS),
-                                 "matchers": list(MATCHERS), "reorder": True, "legacy": True,
+                                 "matchers": list(MATCHERS), "reorder": True, "legacy": False,
                                  "panelSkins": SKIN_CHOICES}}
 
     def _save(self, config):
@@ -256,12 +262,16 @@ class SettingsService(object):
         return {"token": token, "message": message}
 
     def _merge(self, config, imported):
+        def matcher_key(profile):
+            return frozenset((item["type"], str(item["value"]).lower())
+                             for item in profile["matchers"])
+
         actions = dict((a["id"], a) for a in imported["actions"])
         for source in self._profiles(imported):
             if source["id"] == "global":
                 target = config["globalProfile"]
             else:
-                target = next((p for p in config["profiles"] if p["matchers"] == source["matchers"] and p.get("legacyExecutablePath") == source.get("legacyExecutablePath") and (p["matchers"] or p.get("legacyExecutablePath"))), None)
+                target = next((p for p in config["profiles"] if matcher_key(p) == matcher_key(source) and p.get("legacyExecutablePath") == source.get("legacyExecutablePath") and (p["matchers"] or p.get("legacyExecutablePath"))), None)
                 if target is None:
                     target = copy.deepcopy(source)
                     target.update({"id": "profile-" + uuid.uuid4().hex, "gestures": []})

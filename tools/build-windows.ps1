@@ -3,7 +3,11 @@ param(
     [string]$Configuration = 'Release',
     [string]$NuGetPath = 'nuget.exe',
     [string]$MSBuildPath,
-    [string]$InnoCompilerPath
+    [string]$InnoCompilerPath,
+    [ValidateSet('universal', 'x64')]
+    [string]$TargetArchitecture = 'universal',
+    [string]$WebView2X64Installer,
+    [string]$WebView2X86Installer
 )
 
 Set-StrictMode -Version Latest
@@ -91,7 +95,43 @@ try {
         throw "Inno Setup compiler was not found: $InnoCompilerPath"
     }
 
-    & $InnoCompilerPath 'packaging\windows\CrossGestures.iss'
+    # Fetch prerequisites at build time; the generated Setup works offline.
+    $runtimeDirectory = Join-Path $repoRoot 'build\tools\webview2'
+    New-Item -ItemType Directory -Force -Path $runtimeDirectory | Out-Null
+    function Resolve-WebView2Installer([string]$ProvidedPath, [string]$Architecture, [string]$DownloadUri) {
+        $path = $ProvidedPath
+        if (-not $path) {
+            $path = Join-Path $runtimeDirectory ("MicrosoftEdgeWebView2RuntimeInstaller$Architecture.exe")
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                $temporary = $path + '.download'
+                try {
+                    Invoke-WebRequest -UseBasicParsing -Uri $DownloadUri -OutFile $temporary
+                    Move-Item -LiteralPath $temporary -Destination $path -Force
+                } finally {
+                    Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        $path = (Resolve-Path -LiteralPath $path -ErrorAction Stop).ProviderPath
+        if ((Get-Item -LiteralPath $path).Length -lt 50MB) {
+            throw "The WebView2 $Architecture prerequisite must be the full offline installer, not the bootstrapper."
+        }
+        $signature = Get-AuthenticodeSignature -LiteralPath $path
+        if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or
+            $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(?:,|$)') {
+            throw "The WebView2 $Architecture installer does not have a valid Microsoft signature: $path"
+        }
+        Write-Host ("WebView2 $Architecture SHA-256: " + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash)
+        return $path
+    }
+    $runtimeX64 = Resolve-WebView2Installer $WebView2X64Installer 'X64' 'https://go.microsoft.com/fwlink/p/?LinkId=2124701'
+    $innoArguments = @("/DTargetArchitecture=$TargetArchitecture", "/DWebView2X64Installer=$runtimeX64")
+    if ($TargetArchitecture -eq 'universal') {
+        $runtimeX86 = Resolve-WebView2Installer $WebView2X86Installer 'X86' 'https://go.microsoft.com/fwlink/p/?LinkId=2099617'
+        $innoArguments += "/DWebView2X86Installer=$runtimeX86"
+    }
+    & $InnoCompilerPath @innoArguments 'packaging\windows\CrossGestures.iss'
     if ($LASTEXITCODE -ne 0) { throw 'Windows installer build failed.' }
 
     $installer = Get-ChildItem -LiteralPath 'build\windows' `

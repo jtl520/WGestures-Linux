@@ -122,12 +122,18 @@ internal static class WindowsPanelUiSmoke
                 var described = tooltip.Invoke(null, new object[] {
                     new PanelItem {
                         Type = PanelItemTypes.Url, Target = "https://example.com",
-                        Description = "Example site",
+                        Label = "Example", Description = "Example site",
                     },
                 });
-                if ((string)described != "Example site")
+                if ((string)described != "Example" + Environment.NewLine + "Example site")
                     throw new InvalidOperationException(
-                        "The description must win over the target in the tile tooltip.");
+                        "The full name and description must both appear in the tile tooltip.");
+                var unnamed = tooltip.Invoke(null, new object[] {
+                    new PanelItem { Type = PanelItemTypes.Url, Target = "https://example.com", Description = "Example site" },
+                });
+                if ((string)unnamed != "Example site")
+                    throw new InvalidOperationException(
+                        "A tile without a name must retain its description tooltip.");
                 var fallback = tooltip.Invoke(null, new object[] {
                     new PanelItem { Type = PanelItemTypes.Url, Target = "https://example.com" },
                 });
@@ -380,9 +386,9 @@ internal static class WindowsPanelUiSmoke
         if ((third.Text ?? string.Empty) != loaded[2].Label)
             throw new InvalidOperationException(
                 "The tile grid must show the dropped application label.");
-        if (_panel.TooltipFor(third) != "启动软件：" + application)
+        if (_panel.TooltipFor(third) != loaded[2].Label + Environment.NewLine + "启动软件：" + application)
             throw new InvalidOperationException(
-                "A configured tile must show its type and target as the tooltip.");
+                "A configured tile must show its full name, type and target as the tooltip.");
 
         var folderImageBefore = first.Image;
         typeof(QuickPanelForm).GetMethod("UpdateTiles",

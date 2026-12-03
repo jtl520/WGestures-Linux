@@ -150,11 +150,10 @@ namespace WGestures.Core.Impl.Windows
                                 break;
                         }
 
-                        if (GotMessage != null)
-                        {
+                        // A close request is final; an absent (or permissive)
+                        // callback must not restart the message loop.
+                        if (@continue && GotMessage != null)
                             @continue = GotMessage(msg);
-                        }
-                        else @continue = true;
 
 
                     } while (@continue);

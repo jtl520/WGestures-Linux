@@ -10,6 +10,29 @@
 
 #define AppVersion GetVersionNumbersString(AppExe)
 
+; Every release contains its WebView2 prerequisite. No downloads occur on the
+; target machine. The universal package includes both supported architectures.
+#ifndef TargetArchitecture
+  #define TargetArchitecture "universal"
+#endif
+#if (TargetArchitecture != "universal") && (TargetArchitecture != "x64")
+  #error "TargetArchitecture must be universal or x64."
+#endif
+#ifndef WebView2X64Installer
+  #define WebView2X64Installer RepoRoot + "\build\tools\webview2\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+#endif
+#ifnexist WebView2X64Installer
+  #error "The signed WebView2 x64 offline installer must be supplied before packaging."
+#endif
+#if TargetArchitecture == "universal"
+  #ifndef WebView2X86Installer
+    #define WebView2X86Installer RepoRoot + "\build\tools\webview2\MicrosoftEdgeWebView2RuntimeInstallerX86.exe"
+  #endif
+  #ifnexist WebView2X86Installer
+    #error "A universal package also requires the signed WebView2 x86 offline installer."
+  #endif
+#endif
+
 [Setup]
 AppId={{1B31E2EC-F8C5-447E-81DD-AEB121781308}
 AppName=CrossGestures
@@ -23,17 +46,25 @@ DefaultGroupName=CrossGestures
 DisableProgramGroupPage=yes
 LicenseFile={#RepoRoot}\LICENSE
 OutputDir={#RepoRoot}\build\windows
+#if TargetArchitecture == "x64"
+OutputBaseFilename=CrossGestures-{#AppVersion}-x64-Windows-Setup
+#else
 OutputBaseFilename=CrossGestures-{#AppVersion}-Windows-Setup
+#endif
 SetupIconFile={#RepoRoot}\WGestures.App\Resources\icon.ico
 UninstallDisplayIcon={app}\CrossGestures.exe
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
+#if TargetArchitecture == "x64"
+ArchitecturesAllowed=x64compatible
+#else
 ArchitecturesAllowed=x86compatible
+#endif
 ArchitecturesInstallIn64BitMode=x64compatible
 UsePreviousAppDir=no
-MinVersion=6.1sp1
+MinVersion=10.0
 CloseApplications=yes
 RestartApplications=no
 AppMutex=com.jtl520.CrossGestures
@@ -45,6 +76,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加快捷方式："; Flags: unchecked
 
 [Files]
+Source: "{#WebView2X64Installer}"; DestName: "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Flags: dontcopy nocompression
+#if TargetArchitecture == "universal"
+Source: "{#WebView2X86Installer}"; DestName: "MicrosoftEdgeWebView2RuntimeInstallerX86.exe"; Flags: dontcopy nocompression
+#endif
 Source: "{#BuildDir}\*"; DestDir: "{app}"; Excludes: "WGestures.exe,WGestures.exe.config,QuickStartGuide\*,*.pdb,*.xml"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [InstallDelete]
@@ -111,20 +146,32 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExitCode: Integer;
+  RuntimeInstaller: String;
 begin
   Result := '';
-  { Older Windows versions keep the legacy native editor. }
-  if (GetWindowsVersion < $0A000000) or HasWebView2() then
+  if HasWebView2() then
     exit;
+  if IsWin64 then
+    RuntimeInstaller := 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
+  else
+    RuntimeInstaller := 'MicrosoftEdgeWebView2RuntimeInstallerX86.exe';
   try
-    DownloadTemporaryFile('https://go.microsoft.com/fwlink/p/?LinkId=2124703',
-      'MicrosoftEdgeWebview2Setup.exe', '', nil);
-    if not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'),
+    ExtractTemporaryFile(RuntimeInstaller);
+    if not Exec(ExpandConstant('{tmp}\') + RuntimeInstaller,
       '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-      Result := '无法启动 Microsoft WebView2 安装程序。'
-    else if not HasWebView2() then
-      Result := 'WebView2 安装未完成。请联网安装 Microsoft Edge WebView2 Runtime 后重试。';
+      Result := '无法启动随包提供的 WebView2 运行库。请重新运行安装程序。'
+    else begin
+      Log('Offline WebView2 installer exit code: ' + IntToStr(ExitCode));
+      if ExitCode = 3010 then
+        NeedsRestart := True;
+      if not HasWebView2() then
+        Result := 'WebView2 运行库安装未完成（退出码 ' + IntToStr(ExitCode) + '）。统一设置界面需要此运行库，请完成安装后重试。';
+    end;
   except
-    Result := '无法下载 Microsoft WebView2。请检查网络后重试，或先安装 WebView2 Runtime。';
+    Result := '无法安装随包提供的 WebView2 运行库：' + GetExceptionMessage();
   end;
+  { A non-empty result stops application installation. Never silently install an
+    application whose shared settings UI cannot run. }
+  if Result <> '' then
+    Log(Result);
 end;

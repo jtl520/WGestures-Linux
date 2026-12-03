@@ -126,6 +126,15 @@ if ($autoStarterText -notmatch 'Schedule\.Service' -or
     $installerScriptText -notmatch 'schtasks\.exe') {
     throw 'Elevated Windows builds must install securely and autostart through a highest-privilege task.'
 }
+if ($installerScriptText -match 'DownloadTemporaryFile|MicrosoftEdgeWebview2Setup\.exe|将使用本机兼容设置界面' -or
+    $installerScriptText -notmatch 'Source:.*WebView2X64Installer.*Flags: dontcopy' -or
+    $installerScriptText -notmatch 'Source:.*WebView2X86Installer.*Flags: dontcopy' -or
+    $installerScriptText -notmatch 'ExtractTemporaryFile\(RuntimeInstaller\)' -or
+    $installerScriptText -notmatch 'if not HasWebView2\(\) then' -or
+    $installerScriptText -notmatch 'MinVersion=10\.0' -or
+    $installerScriptText -notmatch 'ArchitecturesAllowed=x64compatible') {
+    throw 'Windows Setup must bundle the correct offline WebView2 prerequisite and stop if it cannot be installed.'
+}
 if ($installerScriptText -notmatch
     'Flags:\s+nowait\s+postinstall\s+skipifsilent\s+runascurrentuser') {
     throw 'The post-install launch must inherit Setup elevation because CrossGestures requires administrator privileges.'
@@ -169,7 +178,7 @@ if ($settingsText -match 'File\.ReadAllText.*UpdateLog' -or
     $settingsDesignerText -notmatch 'linkLabel2\.Visible = false') {
     throw 'The simplified About page must not show the old update log, email or donation panel.'
 }
-if ($panelConfigText -notmatch 'Schema\s*=\s*1' -or
+if ($panelConfigText -notmatch 'Schema\s*=\s*2' -or
     $panelConfigText -notmatch 'SlotCount\s*=\s*16' -or
     $panelConfigText -notmatch 'UriSchemeHttp' -or
     $panelConfigText -notmatch '\.lnk' -or
@@ -210,6 +219,12 @@ if (-not $SourceOnly) {
         'defaults\config.plist',
         'defaults\gestures.wg2',
         'settings-ui\index.html',
+        'settings-ui\app.js',
+        'settings-ui\style.css',
+        'Microsoft.Web.WebView2.Core.dll',
+        'Microsoft.Web.WebView2.WinForms.dll',
+        'runtimes\win-x64\native\WebView2Loader.dll',
+        'runtimes\win-x86\native\WebView2Loader.dll',
         'settings-ui\crossgestures.svg'
     )
 

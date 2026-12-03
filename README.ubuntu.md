@@ -8,20 +8,31 @@ the Linux build and do not affect Debian packaging.
 
 | Environment | Session | Backend | Support level |
 | --- | --- | --- | --- |
-| Ubuntu 24.04, GNOME Shell 46 | Wayland | GNOME Shell extension | Primary |
+| Linux, relative mouse + uinput access | Wayland | evdev/uinput daemon | Capability detected |
+| GNOME with available Shell APIs | Wayland | Optional overlay/panel/window integration | Capability detected |
 | Ubuntu 18.04, GNOME 3.28 | Xorg | Python/GTK3 X11 daemon | Primary compatibility |
 | Kali 2026.2, Xfce | X11 | Python/GTK3 X11 daemon | Primary compatibility |
 | Other Debian-family desktops | X11 | Python/GTK3 X11 daemon | Best effort |
 
-GNOME/KDE Wayland sessions other than GNOME Shell 46 are deliberately rejected
-with a diagnostic message. Kali Xfce continues to use X11. Ubuntu 18.04 is out
-of standard security support; application compatibility does not extend the
-operating system's security lifecycle.
+The input backend has no distribution or GNOME version whitelist. X11 requires
+XTEST. Wayland requires python-evdev, access to relative mouse devices and uinput.
+The Shell stage's captured-event signal does not capture native Wayland clients;
+the GNOME extension therefore reports integration readiness separately from input.
+Other Wayland desktops get basic shortcuts/launch/commands, without window context,
+overlay or panel. The physical-key shortcut fallback assumes standard key positions.
+Touchpads/absolute devices and Escape gesture cancellation are not supported by the
+device backend. Device access is installed once with tools/install-device-access.sh;
+the daemon runs unprivileged and releases devices on pause, lock or session switch.
+
+Run `python3 tools/install-user.py` for a reversible user build. The user extension
+metadata admits the current Shell version so actual API probes can run, without
+turning off Shell-wide extension validation. This is not a claim of testing every
+future GNOME release. Python/GTK and .NET runtime minimums still apply.
 
 ## Features
 
 - Right, X1 and X2 gesture triggers; right button is enabled by default.
-- Compact middle-button panel with four columns and up to 16 stable slots, enabled by default for every desktop user
+- Compact multi-page middle-button panel with four columns and 16 stable slots per page, enabled by default for every desktop user
   (including root sessions), for launching desktop applications and
   opening files, folders, or HTTP/HTTPS URLs. Middle is never a gesture trigger
   while the panel option is enabled. Tiles show the configured description as a
@@ -59,15 +70,16 @@ operating system's security lifecycle.
 - Single-direction gestures allow about 35 degrees of drawing error after exact matching.
 - Fresh installs bind right-up to Smart Copy, right-down to Smart Paste, and
   right up-right-up to toggle the current window's always-on-top state.
-- X11 sessions autostart a tray indicator; GNOME 46 uses its native panel indicator.
+- X11 sessions autostart a tray indicator; GNOME uses its native panel indicator.
 - Preferences expose per-user autostart and minimize/close-to-tray switches.
 - Launching preferences as a terminal background job is supported; the GTK
   process detaches its standard streams so shell job control cannot freeze it.
 - Successful actions show the gesture name first (falling back to the action
   name) near the pointer and fade in 300 ms by default.
-- Libadwaita preferences on GNOME 46 and a GTK3 preferences application on X11.
+- Libadwaita preferences on GNOME and a GTK3 preferences application on X11.
 - Atomic configuration at
   `$XDG_CONFIG_HOME/wgestures/gestures-v1.json`, with last-valid backup recovery.
+- Page arrows or the mouse wheel switch pages; + adds a blank page and − deletes the current page after confirmation, retaining at least one page. The selected page survives closing and restarting. Legacy single-page configurations become the first page.
 - Independent atomic quick-panel configuration at
   `$XDG_CONFIG_HOME/wgestures/panel-v1.json`, also with last-valid backup recovery.
 - Allow-list-only import of legacy `.wg2` files. `$type` metadata is never loaded
@@ -95,9 +107,8 @@ wgestures --diagnose --json
 ```
 
 The XDG autostart entry runs `wgestures --daemon`. It starts the X11 process in
-an X11 session and exits immediately in GNOME 46 Wayland, where the Shell
-extension owns input. Unsupported Wayland compositors are never given an X11
-fallback because XWayland cannot safely capture compositor-global input.
+an X11 session, or the evdev service on Wayland. GNOME integration is enabled
+when available. XWayland is never treated as a compositor-global input backend.
 
 ## Build and test
 
@@ -120,7 +131,7 @@ sudo apt install ../wgestures_2.2.3_all.deb
 wgestures --diagnose
 ```
 
-In GNOME 46 Wayland, log out and back in once after the first system-wide
+In GNOME Wayland, log out and back in once after the first system-wide
 installation, then run `wgestures --enable`. X11 sessions start the daemon at
 the next login; it can be tested immediately with `wgestures --daemon`.
 

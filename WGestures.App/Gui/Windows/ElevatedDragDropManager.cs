@@ -1,4 +1,5 @@
 ﻿using System;
+using WGestures.Common.OsSpecific.Windows;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -89,9 +90,6 @@ StringBuilder lpszFile, uint cch);
         private const uint WM_COPYDATA = 0x4a;
 
         private const uint WM_COPYGLOBALDATA = 0x49;
-        private readonly bool IsVistaOrHigher = Environment.OSVersion.Version.Major >= 6;
-
-        private readonly bool Is7OrHigher = (Environment.OSVersion.Version.Major == 6 && Environment.OSVersion.Version.Minor >= 1) || Environment.OSVersion.Version.Major > 6;
         protected ElevatedDragDropManager()
         {
             Application.AddMessageFilter(this);
@@ -99,7 +97,7 @@ StringBuilder lpszFile, uint cch);
 
         public void EnableDragDrop(IntPtr hWnd)
         {
-            if (Is7OrHigher)
+            if (RuntimeCapabilities.HasApi("user32.dll", "ChangeWindowMessageFilterEx"))
             {
                 CHANGEFILTERSTRUCT changeStruct = new CHANGEFILTERSTRUCT();
                 changeStruct.cbSize = Convert.ToUInt32(Marshal.SizeOf(typeof(CHANGEFILTERSTRUCT)));
@@ -107,7 +105,7 @@ StringBuilder lpszFile, uint cch);
                 ChangeWindowMessageFilterEx(hWnd, WM_COPYDATA, ChangeWindowMessageFilterExAction.Allow, ref changeStruct);
                 ChangeWindowMessageFilterEx(hWnd, WM_COPYGLOBALDATA, ChangeWindowMessageFilterExAction.Allow, ref changeStruct);
             }
-            else if (IsVistaOrHigher)
+            else if (RuntimeCapabilities.HasApi("user32.dll", "ChangeWindowMessageFilter"))
             {
                 ChangeWindowMessageFilter(WM_DROPFILES, ChangeWindowMessageFilterFlags.Add);
                 ChangeWindowMessageFilter(WM_COPYDATA, ChangeWindowMessageFilterFlags.Add);

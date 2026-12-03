@@ -4,6 +4,7 @@ import argparse
 import os
 import subprocess
 import sys
+import time
 
 from .diagnostics import collect_diagnostics, diagnostics_json, format_diagnostics
 from .settings import Settings
@@ -51,35 +52,63 @@ def _run_quiet(command):
         return False
 
 
+def _can_wait_for_mouse(diagnostics):
+    devices = diagnostics.get("evdev", {})
+    return (diagnostics["backend"] == "evdev" and devices.get("module") and
+            devices.get("uinput") and diagnostics.get("gsettings", {}).get("available") and
+            not diagnostics.get("configuration", {}).get("error"))
+
+
 def _set_enabled(value, diagnostics):
     settings = Settings()
     if not settings.available:
         print("GSettings 不可用：{0}".format(settings.error), file=sys.stderr)
         return 4
+    if value and diagnostics["backend"] == "unsupported":
+        print(diagnostics["unsupportedReason"], file=sys.stderr)
+        return 3
+    if value and diagnostics["backend"] in ("x11", "evdev") and not diagnostics.get("ready") and not _can_wait_for_mouse(diagnostics):
+        print("\n".join(diagnostics.get("problems", [])), file=sys.stderr)
+        return 3
+    if diagnostics["backend"] == "evdev" and diagnostics.get("gnome", {}).get("available"):
+        if value:
+            from .gnome import prepare_extension
+            try:
+                prepare_extension()
+                if not _run_quiet(["gnome-extensions", "enable", UUID]):
+                    print("GNOME 集成等待重新登录；基础设备手势仍可启动。", file=sys.stderr)
+            except (OSError, ValueError, RuntimeError) as error:
+                print("GNOME 集成：" + str(error), file=sys.stderr)
+        else:
+            _run_quiet(["gnome-extensions", "disable", UUID])
+    runtime = diagnostics.get("evdev", {}) if diagnostics["backend"] == "evdev" else diagnostics["x11"]
     settings.set("enabled", value)
-    if diagnostics["backend"] == "gnome46-wayland":
-        command = ["gnome-extensions", "enable" if value else "disable", UUID]
-        if not _run_quiet(command):
-            print("GNOME Shell 尚未发现扩展；首次安装后请注销并重新登录。",
-                  file=sys.stderr)
-            return 2
-    elif value and diagnostics["backend"] == "x11" and \
-            diagnostics["x11"].get("daemon") is None:
+    if value and diagnostics["backend"] in ("x11", "evdev") and runtime.get("daemon") is None:
         main_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "main.py")
-        with open(os.devnull, "wb") as sink:
-            subprocess.Popen(
-                [sys.executable, main_path, "--daemon"],
-                stdin=sink, stdout=sink, stderr=sink,
-                close_fds=True, start_new_session=True)
+        from .storage import runtime_directory
+        os.makedirs(runtime_directory(), mode=0o700, exist_ok=True)
+        with open(os.devnull, "rb") as source, open(os.path.join(runtime_directory(), "backend.log"), "ab") as log:
+            subprocess.Popen([sys.executable, main_path, "--daemon"], stdin=source,
+                             stdout=log, stderr=log, close_fds=True, start_new_session=True)
+    if value and diagnostics["backend"] == "evdev":
+        from .evdev_backend import probe_evdev
+        for _ in range(30):
+            status = probe_evdev().get("daemon")
+            if status:
+                if status.get("inputReady"):
+                    return 0
+                if settings.get("paused"):
+                    return 0
+            time.sleep(0.1)
+        print("设备后端未就绪，请检查 --diagnose 和运行目录中的 backend.log", file=sys.stderr)
+        return 3
     return 0
 
 
 def _daemon():
     diagnostics = collect_diagnostics()
-    if diagnostics["backend"] == "gnome46-wayland":
-        return 0
-    if diagnostics["backend"] != "x11":
-        print(diagnostics["unsupportedReason"], file=sys.stderr)
+    if diagnostics["backend"] not in ("x11", "evdev") or (not diagnostics.get("ready") and not _can_wait_for_mouse(diagnostics)):
+        print(diagnostics["unsupportedReason"] or "\n".join(diagnostics["problems"]), file=sys.stderr)
         return 3
     try:
         import fcntl
@@ -90,13 +119,23 @@ def _daemon():
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except IOError:
             return 0
+        if diagnostics["backend"] == "evdev":
+            from .evdev_backend import EvdevBackend
+            if diagnostics.get("gnome", {}).get("available") and Settings().get("enabled"):
+                from .gnome import prepare_extension
+                try:
+                    prepare_extension()
+                    _run_quiet(["gnome-extensions", "enable", UUID])
+                except (OSError, ValueError, RuntimeError) as error:
+                    print("GNOME 集成：" + str(error), file=sys.stderr)
+            return EvdevBackend().run()
         from .x11_backend import X11Backend
         return X11Backend().run()
     except ImportError as error:
-        print("X11 后端缺少依赖：{0}".format(error), file=sys.stderr)
+        print("输入后端缺少依赖：{0}".format(error), file=sys.stderr)
         return 4
     except Exception as error:
-        print("X11 后端启动失败：{0}".format(error), file=sys.stderr)
+        print("输入后端启动失败：{0}".format(error), file=sys.stderr)
         return 5
 
 
@@ -106,13 +145,10 @@ def _settings(diagnostics):
         if not settings.available:
             print("GSettings 不可用：{0}".format(settings.error), file=sys.stderr)
             return 4
-        try:
-            from .webprefs import run_preferences
-        except (ImportError, ValueError):
-            from .prefs import run_preferences
+        from .webprefs import run_preferences
         return run_preferences()
-    except ImportError as error:
-        print("设置界面缺少 GTK3/PyGObject：{0}".format(error), file=sys.stderr)
+    except (ImportError, ValueError) as error:
+        print("设置界面缺少 GTK3/PyGObject 或 WebKitGTK，请重新安装 CrossGestures 及其依赖：{0}".format(error), file=sys.stderr)
         return 4
 
 
@@ -132,6 +168,7 @@ def build_parser():
     parser.add_argument(
         "--panel-type", choices=("application", "file", "folder", "url"),
         help=argparse.SUPPRESS)
+    parser.add_argument("--panel-page", metavar="PAGE_ID", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="诊断输出 JSON")
     return parser
 
@@ -149,7 +186,8 @@ def main(argv=None):
     if args.panel_edit is not None:
         try:
             from .panel_ui import edit_panel_slot
-            return edit_panel_slot(args.panel_edit, initial_type=args.panel_type)
+            return edit_panel_slot(args.panel_edit, initial_type=args.panel_type,
+                                   page_id=args.panel_page)
         except (ImportError, ValueError) as error:
             print("无法编辑面板格子：{0}".format(error), file=sys.stderr)
             return 4
@@ -178,12 +216,16 @@ def main(argv=None):
         settings.set("paused", False)
         return 0
     if args.status:
-        print("enabled={0} paused={1} backend={2} grab={3}".format(
+        grab_status = diagnostics["x11"]["triggerGrabStatus"]
+        if diagnostics["backend"] == "evdev":
+            device_status = diagnostics.get("evdev", {}).get("daemon") or {}
+            grab_status = "active" if device_status.get("inputReady") else "idle"
+        print("enabled={0} paused={1} backend={2} grab={3} ready={4}".format(
             str(settings.get("enabled")).lower(),
             str(settings.get("paused")).lower(), diagnostics["backend"],
-            diagnostics["x11"]["triggerGrabStatus"]))
+            grab_status, str(diagnostics.get("ready", False)).lower()))
         return 0 if settings.available else 4
     if args.diagnose:
         print(diagnostics_json(diagnostics) if args.json else format_diagnostics(diagnostics))
-        return 0 if diagnostics["backend"] != "unsupported" else 3
+        return 0 if diagnostics.get("ready") else 3
     return _settings(diagnostics)

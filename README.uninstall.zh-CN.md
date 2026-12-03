@@ -148,3 +148,11 @@ pgrep -af '/usr/lib/wgestures/main.py --daemon'
 如果仍有匹配项，执行第 2 节中的精确 `pkill` 命令，然后完整注销并重新登录。
 如果没有匹配项，则检查系统中是否还运行着其他全局鼠标手势、按键映射或输入抓取
 软件；已经卸载的 CrossGestures 文件本身不会继续抓取鼠标按钮。
+
+## 用户级能力检测版
+
+先以桌面用户执行 `~/.local/bin/wgestures --disable`，等待设备抓取释放。
+用户安装器在 `~/.local/share/crossgestures-backups/` 保存被替换文件及路径清单，
+可用 `python3 tools/restore-user-install.py 备份目录` 恢复；原手势配置不会被删除。
+如同时撤销设备权限，执行 `sudo ./tools/uninstall-device-access.sh`。
+GNOME 已加载的扩展代码需要注销再登录才能切回恢复的版本。

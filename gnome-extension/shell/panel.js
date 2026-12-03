@@ -1,12 +1,15 @@
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Mtk from 'gi://Mtk';
+import Pango from 'gi://Pango';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-import {matchesExecutableName, validPanelTarget, visiblePanelRows} from '../core/panel.js';
+import {expandDesktopExec, matchesExecutableName, panelPage, PANEL_SLOT_COUNT, validPanelTarget, visiblePanelRows} from '../core/panel.js';
 import {PanelStore} from './storage.js';
 
 
@@ -50,6 +53,9 @@ export class QuickPanel {
         this._config = null;
         this._dirty = true;
         this._expanded = false;
+        this._editing = false;
+        this._scrollDelta = 0;
+        this._grab = null;
         this._faviconRequests = new Set();
         this.actor = new St.BoxLayout({
             vertical: true,
@@ -58,8 +64,15 @@ export class QuickPanel {
             visible: false,
             style_class: 'wgestures-quick-panel',
         });
+        this.actor.connect('captured-event', (_actor, event) => this._onCapturedEvent(event));
         Main.uiGroup.add_child(this.actor);
         this._skinSignal = settings?.connect('changed::panel-skin', () => this._refreshAppearance());
+        this._scaleSignal = settings?.connect('changed::panel-scale', () => {
+            if (this.visible) {
+                this._itemMenu?.close();
+                this.showAt(...this._anchor);
+            }
+        });
         this._desktopSignal = this._desktopSettings.connect('changed::color-scheme', () => this._refreshAppearance());
         this._itemMenu = null;
         this._itemMenuManager = new PopupMenu.PopupMenuManager(this.actor);
@@ -77,7 +90,7 @@ export class QuickPanel {
                 if (this.visible)
                     GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
                         if (this.visible && this._dirty)
-                            this._reload();
+                            this._refreshContents();
                         return GLib.SOURCE_REMOVE;
                     });
             });
@@ -91,6 +104,13 @@ export class QuickPanel {
     }
 
     showAt(x, y) {
+        if (!this.visible) {
+            const expanded = this._settings?.get_boolean('panel-default-expanded') ?? false;
+            if (this._expanded !== expanded) {
+                this._expanded = expanded;
+                this._dirty = true;
+            }
+        }
         this._anchor = [x, y];
         this._refreshAppearance();
         const monitorIndex = global.display.get_monitor_index_for_rect(new Mtk.Rectangle({
@@ -105,10 +125,26 @@ export class QuickPanel {
         this.actor.show();
         const [, width] = this.actor.get_preferred_width(-1);
         const [, height] = this.actor.get_preferred_height(width);
-        const left = Math.max(area.x, Math.min(Math.round(x - width / 2), area.x + area.width - width));
-        const top = Math.max(area.y, Math.min(Math.round(y - height / 2), area.y + area.height - height));
+        const percentage = this._settings?.get_int('panel-scale') ?? 100;
+        const requested = Number.isInteger(percentage) && percentage >= 50 && percentage <= 200
+            ? percentage / 100 : 1;
+        // Scale the whole actor, so text, icons, padding and hit targets keep
+        // their proportions. Keep the saved percentage when a small screen
+        // requires a lower display scale to fit every row and the close hint.
+        const scale = Math.min(requested, area.width / width, area.height / height);
+        this.actor.set_scale(scale, scale);
+        const scaledWidth = width * scale;
+        const scaledHeight = height * scale;
+        const left = Math.max(area.x, Math.min(Math.round(x - scaledWidth / 2), area.x + area.width - scaledWidth));
+        const top = Math.max(area.y, Math.min(Math.round(y - scaledHeight / 2), area.y + area.height - scaledHeight));
         this.actor.set_position(left, top);
-        global.stage.set_key_focus(this.actor);
+        // A regular Shell actor does not receive clicks routed to Wayland
+        // clients. Use the same modal input grab as Shell popup menus so an
+        // outside click reaches our dismissal handler.
+        if (!this._grab)
+            this._grab = Main.pushModal(this.actor, {actionMode: Shell.ActionMode.POPUP});
+        else
+            global.stage.set_key_focus(this.actor);
     }
 
     _applyMonitorLayout(area) {
@@ -142,11 +178,14 @@ export class QuickPanel {
 
     close() {
         this._itemMenu?.close();
+        if (this._grab) {
+            const grab = this._grab;
+            this._grab = null;
+            Main.popModal(grab);
+        }
         if (!this.visible)
             return;
         this.actor.hide();
-        if (this._expanded) { this._expanded = false; this._dirty = true; }
-        global.stage.set_key_focus(null);
         this._onClosed?.();
     }
 
@@ -167,8 +206,44 @@ export class QuickPanel {
         return false;
     }
 
+    _onCapturedEvent(event) {
+        if (!this.visible)
+            return Clutter.EVENT_PROPAGATE;
+        if (event.type() === Clutter.EventType.KEY_PRESS &&
+            event.get_key_symbol() === Clutter.KEY_Escape) {
+            this.close();
+            return Clutter.EVENT_STOP;
+        }
+        const actor = global.stage.get_event_actor?.(event) || event.get_source?.();
+        if (event.type() === Clutter.EventType.SCROLL && this.containsActor(actor)) {
+            if (!this._itemMenu?.isOpen && !this._editing) {
+                const direction = event.get_scroll_direction();
+                if (direction === Clutter.ScrollDirection.UP || direction === Clutter.ScrollDirection.LEFT)
+                    this._changePage(-1);
+                else if (direction === Clutter.ScrollDirection.DOWN || direction === Clutter.ScrollDirection.RIGHT)
+                    this._changePage(1);
+                else if (direction === Clutter.ScrollDirection.SMOOTH) {
+                    const [dx, dy] = event.get_scroll_delta();
+                    this._scrollDelta += dy || dx;
+                    if (Math.abs(this._scrollDelta) >= 1) {
+                        this._changePage(Math.sign(this._scrollDelta));
+                        this._scrollDelta = 0;
+                    }
+                }
+            }
+            return Clutter.EVENT_STOP;
+        }
+        if (event.type() === Clutter.EventType.BUTTON_PRESS && !this.containsActor(actor)) {
+            this.close();
+            return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+    }
+
     destroy() {
+        this.close();
         if (this._skinSignal) this._settings.disconnect(this._skinSignal);
+        if (this._scaleSignal) this._settings.disconnect(this._scaleSignal);
         this._desktopSettings.disconnect(this._desktopSignal);
         this._settings = this._desktopSettings = null;
         this._monitor?.cancel();
@@ -183,11 +258,20 @@ export class QuickPanel {
         this._faviconRequests = null;
     }
 
+    _refreshContents() {
+        this._dirty = true;
+        // A file update can add rows while the popup is already open. Refit
+        // its transformed size and anchor as well as rebuilding the contents.
+        if (this.visible)
+            this.showAt(...this._anchor);
+    }
+
     _reload() {
         this._itemMenu?.destroy();
         this._itemMenu = null;
         const loaded = this._store.load();
         this._config = loaded.config;
+        const page = panelPage(this._config);
         this._dirty = false;
         for (const child of this.actor.get_children())
             child.destroy();
@@ -202,7 +286,7 @@ export class QuickPanel {
         });
         header.add_child(expand);
         this.actor.add_child(header);
-        const rows = visiblePanelRows(this._config.slots, this._expanded);
+        const rows = visiblePanelRows(page.slots, this._expanded);
         for (let rowIndex = 0; rowIndex < rows; rowIndex++) {
             const row = new St.BoxLayout({
                 style_class: 'wgestures-quick-panel-row',
@@ -211,15 +295,109 @@ export class QuickPanel {
             this.actor.add_child(row);
             for (let column = 0; column < 4; column++) {
                 const index = rowIndex * 4 + column;
-                row.add_child(this._tile(index, this._config.slots[index]));
+                row.add_child(this._tile(index, page.slots[index]));
             }
         }
-        const footer = new St.BoxLayout({style_class: 'wgestures-panel-footer'});
-        footer.add_child(new St.Label({text: `${this._config.slots.filter(Boolean).length} 个快捷项`, x_expand: true}));
-        footer.add_child(new St.Label({text: 'Esc 关闭'}));
+        const footer = new St.BoxLayout({vertical: true, style_class: 'wgestures-panel-footer',
+            style: `spacing: ${Math.max(6, this._layout.spacing)}px;`});
+        const navigation = new St.BoxLayout({style: `spacing: ${this._layout.spacing}px;`});
+        const pageIndex = this._config.pages.indexOf(page);
+        this._pagePrevious = this._pageButton('‹', '上一页', pageIndex > 0, () => this._changePage(-1));
+        this._pageNext = this._pageButton('›', '下一页', pageIndex < this._config.pages.length - 1, () => this._changePage(1));
+        this._pagePositionLabel = new St.Label({text: `${pageIndex + 1} / ${this._config.pages.length} 页`,
+            x_expand: true, x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER});
+        this._pageAdd = this._pageButton('＋', '新增空白页', true, () => this._addPage());
+        this._pageDelete = this._pageButton('删除页', '删除当前页', this._config.pages.length > 1,
+            () => this._showDeletePageMenu(this._pageDelete, page.id));
+        for (const control of [this._pagePrevious, this._pagePositionLabel, this._pageNext, this._pageAdd, this._pageDelete])
+            navigation.add_child(control);
+        footer.add_child(navigation);
+        const status = new St.BoxLayout();
+        status.add_child(new St.Label({text: `${page.slots.filter(Boolean).length} 个快捷项`, x_expand: true}));
+        status.add_child(new St.Label({text: 'Esc 关闭'}));
+        footer.add_child(status);
         this.actor.add_child(footer);
         for (const warning of loaded.warnings)
             Main.notifyError('CrossGestures 面板', warning);
+    }
+
+    _pageButton(label, accessibleName, enabled, action) {
+        const button = new St.Button({label, accessible_name: accessibleName,
+            reactive: enabled, can_focus: enabled, style_class: 'wgestures-panel-expand',
+            opacity: enabled ? 255 : 90});
+        button.connect('clicked', action);
+        return button;
+    }
+
+    _updatePages(update) {
+        try {
+            // Editors and file monitors may have saved another page since the
+            // current grid was built. Always mutate the latest complete file.
+            const config = this._store.load().config;
+            if (update(config) === false)
+                return;
+            this._store.save(config);
+            this._refreshContents();
+        } catch (error) {
+            Main.notifyError('CrossGestures 面板', error.message);
+        }
+    }
+
+    _changePage(delta) {
+        if (this._itemMenu?.isOpen || this._editing)
+            return;
+        this._updatePages(config => {
+            const current = panelPage(config, this._config?.activePageId);
+            const index = config.pages.indexOf(current);
+            const next = Math.max(0, Math.min(config.pages.length - 1, index + delta));
+            if (next === index)
+                return false;
+            config.activePageId = config.pages[next].id;
+        });
+    }
+
+    _addPage() {
+        if (this._itemMenu?.isOpen || this._editing)
+            return;
+        this._updatePages(config => {
+            const ids = new Set(config.pages.map(page => page.id));
+            let id;
+            do { id = `page-${GLib.uuid_string_random()}`; } while (ids.has(id));
+            const page = {id, name: `第 ${config.pages.length + 1} 页`,
+                slots: Array(PANEL_SLOT_COUNT).fill(null)};
+            config.pages.push(page);
+            config.activePageId = page.id;
+        });
+    }
+
+    _showDeletePageMenu(button, pageId) {
+        if (this._editing || this._config.pages.length <= 1)
+            return;
+        this._itemMenu?.destroy();
+        const menu = new PopupMenu.PopupMenu(button, 0.5, St.Side.TOP);
+        this._itemMenu = menu;
+        Main.uiGroup.add_child(menu.actor);
+        menu.actor.connect('captured-event', (_actor, event) => this._onCapturedEvent(event));
+        this._itemMenuManager.addMenu(menu);
+        menu.addAction('确认删除此页及全部快捷项', () => {
+            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                this._deletePage(pageId);
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+        menu.addAction('取消', () => {});
+        menu.open();
+    }
+
+    _deletePage(pageId) {
+        this._updatePages(config => {
+            const index = config.pages.findIndex(page => page.id === pageId);
+            if (index < 0 || config.pages.length <= 1)
+                return false;
+            config.pages.splice(index, 1);
+            if (config.activePageId === pageId)
+                config.activePageId = config.pages[Math.max(0, index - 1)].id;
+        });
     }
 
     _tile(index, item) {
@@ -233,11 +411,18 @@ export class QuickPanel {
             icon_size: item ? this._layout.iconSize : Math.max(16, Math.round(this._layout.iconSize / 2)),
             style_class: item ? '' : 'wgestures-quick-panel-empty-icon',
         }));
-        content.add_child(new St.Label({
+        const label = new St.Label({
             text: item?.label || '添加',
             style_class: 'wgestures-quick-panel-label',
-            style: `width: ${Math.max(56, this._layout.tileWidth - 20)}px;`,
-        }));
+            style: `width: ${this._layout.tileWidth}px; ` +
+                `font-size: ${Math.max(10, Math.round(11 * this._layout.tileWidth / 84))}px;`,
+        });
+        label.clutter_text.set_single_line_mode(false);
+        label.clutter_text.set_line_wrap(true);
+        label.clutter_text.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR);
+        label.clutter_text.set_ellipsize(Pango.EllipsizeMode.END);
+        label.clutter_text.set_line_alignment(Pango.Alignment.CENTER);
+        content.add_child(label);
         const button = new St.Button({
             child: content,
             reactive: true,
@@ -265,24 +450,28 @@ export class QuickPanel {
     }
 
     _showItemMenu(button, index, item) {
+        const pageId = panelPage(this._config).id;
         this._itemMenu?.destroy();
         const menu = new PopupMenu.PopupMenu(button, 0.5, St.Side.TOP);
         this._itemMenu = menu;
         Main.uiGroup.add_child(menu.actor);
+        // A child menu has its own modal grab. Its captured events start at
+        // that actor, so it must also handle dismissal of the whole panel.
+        menu.actor.connect('captured-event', (_actor, event) => this._onCapturedEvent(event));
         this._itemMenuManager.addMenu(menu);
         if (item) {
-            menu.addAction('编辑', () => this._edit(index));
+            menu.addAction('编辑', () => this._edit(index, null, pageId));
             menu.addAction('删除', () => {
                 // Rebuilding the tile grid also destroys the menu source.
                 // Defer it until the activation signal has unwound.
                 GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-                    this._delete(index);
+                    this._delete(index, pageId);
                     return GLib.SOURCE_REMOVE;
                 });
             });
         } else {
             for (const [type, label] of Object.entries(PANEL_ACTION_LABELS))
-                menu.addAction(label, () => this._edit(index, type));
+                menu.addAction(label, () => this._edit(index, type, pageId));
         }
         menu.open();
     }
@@ -347,9 +536,7 @@ export class QuickPanel {
             process.wait_check_async(null, (source, result) => {
                 try {
                     source.wait_check_finish(result);
-                    this._dirty = true;
-                    if (this.visible)
-                        this._reload();
+                    this._refreshContents();
                 } catch (_error) {
                     // Offline sites keep the stable themed browser icon.
                 }
@@ -359,29 +546,31 @@ export class QuickPanel {
         }
     }
 
-    _edit(index, initialType = null) {
+    _edit(index, initialType = null, pageId = panelPage(this._config).id) {
         // The editor is a separate GTK process. Close the Shell actor first so
         // its global outside-click handler cannot swallow the editor's first
         // click.
         this.close();
+        this._editing = true;
         try {
-            const command = ['wgestures', '--panel-edit', String(index)];
+            const command = ['wgestures', '--panel-edit', String(index), '--panel-page', pageId];
             if (initialType)
                 command.push('--panel-type', initialType);
             const process = Gio.Subprocess.new(
                 command,
                 Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE
             );
-            process.wait_async(null, (source, result) => {
+            process.wait_check_async(null, (source, result) => {
+                this._editing = false;
                 try {
-                    source.wait_finish(result);
-                    if (this.visible)
-                        this._reload();
+                    source.wait_check_finish(result);
+                    this._refreshContents();
                 } catch (error) {
                     Main.notifyError('CrossGestures 面板', error.message);
                 }
             });
         } catch (error) {
+            this._editing = false;
             Main.notifyError('CrossGestures 面板', `无法打开格子编辑器：${error.message}`);
         }
     }
@@ -408,11 +597,13 @@ export class QuickPanel {
         return false;
     }
 
-    _delete(index) {
-        this._config.slots[index] = null;
-        this._store.save(this._config);
-        this._dirty = true;
-        this._reload();
+    _delete(index, pageId = panelPage(this._config).id) {
+        this._updatePages(config => {
+            const page = config.pages.find(item => item.id === pageId);
+            if (!page)
+                return false;
+            page.slots[index] = null;
+        });
     }
 
     _resolveExecutable(target, workingDirectory = null) {
@@ -451,8 +642,16 @@ export class QuickPanel {
                         this._resolveExecutable(item.target, item.workingDirectory);
                     if (item.activateIfRunning && this._activateRunning(executable))
                         return;
-                    const [, parsedArguments] = GLib.shell_parse_argv(item.arguments || '');
-                    const command = [executable, ...parsedArguments];
+                    const argumentsText = String(item.arguments || '').trim();
+                    const parsedArguments = argumentsText ? GLib.shell_parse_argv(argumentsText)[1] : [];
+                    const command = application ? expandDesktopExec(
+                        GLib.shell_parse_argv(application.get_commandline())[1], {
+                            name: application.get_name() || '',
+                            icon: application.get_string('Icon') || '',
+                            filename: application.get_filename() || '',
+                        }
+                    ) : [executable];
+                    command.push(...parsedArguments);
                     if (item.runAsAdministrator) {
                         const pkexec = GLib.find_program_in_path('pkexec');
                         if (!pkexec)

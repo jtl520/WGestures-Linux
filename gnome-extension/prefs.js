@@ -342,8 +342,7 @@ class GestureEditor {
 
 export default class WGesturesPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
-        // Packaged installs use the same local UI on Wayland, X11 and Windows.
-        // Standalone extension installs retain the native preferences below.
+        // All supported platforms use the bundled shared settings page.
         if (GLib.find_program_in_path('wgestures')) {
             try {
                 Gio.Subprocess.new(['wgestures', '--settings'], Gio.SubprocessFlags.NONE);
@@ -352,22 +351,16 @@ export default class WGesturesPreferences extends ExtensionPreferences {
                     return GLib.SOURCE_REMOVE;
                 });
                 return;
-            } catch (_) { /* Fall back to extension-only preferences. */ }
+            } catch (error) {
+                console.error(`CrossGestures settings: ${error.message}`);
+            }
         }
-        this._window = window;
-        this._settings = this.getSettings();
-        this._migrateMiddleButton();
-        this._store = new ConfigStore();
-        const loaded = this._store.load();
-        this._config = loaded.config;
-        window.set_default_size(760, 720);
-
-        this._buildGeneralPage();
-        this._buildGesturesPage();
-        this._buildApplicationsPage();
-        this._buildImportPage();
-        for (const warning of loaded.warnings)
-            this._toast(warning);
+        const page = new Adw.PreferencesPage({title: _('设置'), icon_name: 'preferences-system-symbolic'});
+        const group = new Adw.PreferencesGroup();
+        group.add(new Adw.ActionRow({title: _('无法启动设置页面'),
+            subtitle: _('请安装完整的 CrossGestures 软件包及其 WebKitGTK 依赖，再重新打开设置。')}));
+        page.add(group);
+        window.add(page);
     }
 
     _buildGeneralPage() {
@@ -437,6 +430,25 @@ export default class WGesturesPreferences extends ExtensionPreferences {
             });
             buttonsGroup.add(row);
         }
+
+        const panelGroup = new Adw.PreferencesGroup({title: _('弹出面板')});
+        const panelDefaultState = new Adw.ComboRow({
+            title: _('面板默认状态'),
+            subtitle: _('每次打开面板时应用'),
+            model: Gtk.StringList.new([_('折叠'), _('展开')]),
+            selected: this._settings.get_boolean('panel-default-expanded') ? 1 : 0,
+        });
+        panelDefaultState.connect('notify::selected', () =>
+            this._settings.set_boolean('panel-default-expanded', panelDefaultState.selected === 1));
+        const panelDefaultSignal = this._settings.connect('changed::panel-default-expanded', () => {
+            panelDefaultState.selected = this._settings.get_boolean('panel-default-expanded') ? 1 : 0;
+        });
+        panelDefaultState.connect('unrealize', () => this._settings.disconnect(panelDefaultSignal));
+        panelGroup.add(panelDefaultState);
+        const panelScale = this._spinRow(_('面板缩放（%）'), 'panel-scale', 50, 200, 1);
+        panelScale.subtitle = _('仅缩放弹出面板，超出屏幕时自动适配');
+        panelGroup.add(panelScale);
+        page.add(panelGroup);
 
         const recognition = new Adw.PreferencesGroup({title: _('识别')});
         page.add(recognition);

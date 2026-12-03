@@ -97,8 +97,9 @@ function normalizeAction(raw, seenIds, warnings) {
         let normalizedAccelerator = accelerator;
         try {
             normalizedAccelerator = normalizeAccelerator(accelerator);
-        } catch (_error) {
-            // Preserve invalid custom shortcuts so the existing warning path handles them.
+        } catch (error) {
+            warnings.push(`已忽略无效快捷键动作 ${id}：${error.message}`);
+            return null;
         }
         if (id === 'smart-copy' && normalizedAccelerator === '<Control>c')
             actionType = 'CopyAction';

@@ -13,14 +13,17 @@ import gi
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gio", "2.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, Gio, GLib, Gtk
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 from .panel_skins import resolve_skin
 
 from .panel import (PANEL_ITEM_TYPES, PANEL_SLOT_COUNT, PanelStore,
-                    default_panel_label, favicon_cache_path, favicon_url,
+                    add_panel_page, create_default_panel, default_panel_label,
+                    desktop_exec_argv, favicon_cache_path, favicon_url,
                     find_running_process_pid, is_valid_favicon, normalize_panel,
-                    panel_item_from_drop_uri, visible_panel_rows)
+                    panel_item_from_drop_uri, panel_page, panel_slots,
+                    remove_panel_page, select_panel_page, visible_panel_rows)
 
 
 TYPE_LABELS = {
@@ -58,14 +61,15 @@ _FILE_MANAGER_FALLBACK_COMMANDS = (
 )
 
 
-def panel_layout_for_area(width, height):
+def panel_layout_for_area(width, height, percent=100):
     """Return adaptive GTK panel dimensions for a logical monitor area."""
     scale = max(0.85, min(1.25, min(width, height) / 1080.0))
-    return (
+    base = (
         int(round(84 * scale)), int(round(84 * scale)),
         int(round(36 * scale)), max(3, int(round(4 * scale))),
         max(8, int(round(10 * scale))),
     )
+    return tuple(max(1, int(round(value * percent / 100.0))) for value in base)
 
 
 def _file_manager_commands(desktop=None):
@@ -523,11 +527,8 @@ class PanelItemDialog(Gtk.Dialog):
     def result_item(self):
         item_type = self.type_combo.get_active_id()
         target = self.target_entry.get_text().strip()
-        candidate = {
-            "schemaVersion": 1,
-            "slots": [None for _index in range(16)],
-        }
-        candidate["slots"][self.index] = {
+        candidate = create_default_panel()
+        panel_slots(candidate)[self.index] = {
             "id": self.item.get("id", "slot-{0}".format(self.index + 1))
             if self.item else "slot-{0}".format(self.index + 1),
             "label": self.label_entry.get_text().strip() or
@@ -535,7 +536,7 @@ class PanelItemDialog(Gtk.Dialog):
             "type": item_type,
             "target": target,
         }
-        slot = candidate["slots"][self.index]
+        slot = panel_slots(candidate)[self.index]
         description = self.description_entry.get_text().strip()
         if description:
             slot["description"] = description
@@ -552,7 +553,7 @@ class PanelItemDialog(Gtk.Dialog):
                 slot["activateIfRunning"] = True
         if item_type == "url" and self.browser_combo.get_active_id():
             slot["browser"] = self.browser_combo.get_active_id()
-        normalized = normalize_panel(candidate)["config"]["slots"][self.index]
+        normalized = panel_slots(normalize_panel(candidate)["config"])[self.index]
         if normalized is None:
             raise ValueError("目标无效，请检查动作类型和路径或网址")
         if item_type == "application":
@@ -565,24 +566,30 @@ class PanelItemDialog(Gtk.Dialog):
         return normalized
 
 
-def edit_panel_slot(index, parent=None, initial_type=None):
+def edit_panel_slot(index, parent=None, initial_type=None, page_id=None):
     if index < 0 or index >= 16:
         raise ValueError("面板格子索引必须在 0 到 15 之间")
     if initial_type is not None and initial_type not in PANEL_ITEM_TYPES:
         raise ValueError("未知的面板动作类型：{0}".format(initial_type))
     store = PanelStore()
     panel = store.load()["config"]
+    page_id = panel_page(panel, page_id)["id"]
     dialog = PanelItemDialog(
-        parent, index, panel["slots"][index], initial_type=initial_type)
+        parent, index, panel_slots(panel, page_id)[index], initial_type=initial_type)
     response = dialog.run()
     if response == Gtk.ResponseType.REJECT:
-        panel["slots"][index] = None
-        store.save(panel)
-        dialog.destroy()
+        try:
+            panel = store.load()["config"]
+            panel_slots(panel, page_id)[index] = None
+            store.save(panel)
+        finally:
+            dialog.destroy()
         return 0
     while response == Gtk.ResponseType.OK:
         try:
-            panel["slots"][index] = dialog.result_item()
+            item = dialog.result_item()
+            panel = store.load()["config"]
+            panel_slots(panel, page_id)[index] = item
             store.save(panel)
             dialog.destroy()
             return 0
@@ -666,7 +673,13 @@ def launch_panel_item(item, application_records=None, uri_launcher=None):
                 executable):
             return
         if direct_launch:
-            command = [executable] + shlex.split(arguments)
+            if app is not None:
+                command = desktop_exec_argv(
+                    app.get_commandline(), app.get_name() or "",
+                    app.get_string("Icon") or "", app.get_filename() or "")
+            else:
+                command = [executable]
+            command += shlex.split(arguments)
             if run_as_admin:
                 pkexec = shutil.which("pkexec")
                 if pkexec is None:
@@ -708,7 +721,8 @@ def launch_panel_item(item, application_records=None, uri_launcher=None):
 
 
 class QuickPanel(Gtk.Window):
-    def __init__(self, on_closed=None, get_skin=None):
+    def __init__(self, on_closed=None, get_skin=None, get_scale=None,
+                 get_default_expanded=None):
         Gtk.Window.__init__(self, type=Gtk.WindowType.POPUP)
         self.set_decorated(False)
         self.set_keep_above(True)
@@ -723,6 +737,12 @@ class QuickPanel(Gtk.Window):
         self.connect("destroy", self._dispose_focus_display)
         self._theme_signature = None
         self._get_skin = get_skin or (lambda: "system")
+        self._get_scale = get_scale or (lambda: 100)
+        self._get_default_expanded = get_default_expanded or (lambda: False)
+        self._layout_factor = 1.0
+        self._base_tile_width = 104
+        self._content_spacing = 6
+        self._pending_layout = False
         self._css = Gtk.CssProvider()
         screen = self.get_screen()
         visual = screen.get_rgba_visual()
@@ -753,19 +773,26 @@ class QuickPanel(Gtk.Window):
         self._tile_width = 104
         self._tile_height = 92
         self._icon_size = 40
+        self._empty_icon_size = 20
         self._grid_spacing = 8
+        self._scroll_delta = 0.0
+        self.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self.connect("scroll-event", self._scroll_pages)
         self.connect("key-press-event", self._key_press)
         self.connect("focus-in-event", self._focus_in)
         self.connect("focus-out-event", self._focus_out)
 
-    def show_at(self, x, y):
-        if not self.get_visible() and self._expanded:
-            self._expanded = False
-            self._config_changed = True
-            self._grid = None
+    def show_at(self, x, y, activate=True):
+        if not self.get_visible():
+            expanded = bool(self._get_default_expanded())
+            if self._expanded != expanded:
+                self._expanded = expanded
+                self._config_changed = True
+                self._grid = None
         self._closing = False
-        self._shown_at = time.monotonic()
-        self._activated_once = False
+        if activate:
+            self._shown_at = time.monotonic()
+            self._activated_once = False
         if self._watchdog_source is None:
             self._watchdog_source = GLib.timeout_add(500, self._watchdog_tick)
         self.config = self._load_config_if_changed()
@@ -773,35 +800,65 @@ class QuickPanel(Gtk.Window):
         monitor = display.get_monitor_at_point(int(x), int(y))
         area = monitor.get_workarea()
         self._apply_monitor_layout(area)
+        self._pending_layout = False
         self._apply_style()
         if self._grid is None or self._config_changed:
             self._rebuild_tiles()
-        self.show_all()
         self.realize()
+        # present()/mapping may queue a GDK focus request. Remember the owner
+        # before either operation, rather than after sync has focused us.
+        if activate:
+            self._remember_keyboard_focus()
+        self.show_all()
+        # Font metrics vary by theme and language. Fit the actual requested
+        # dimensions, rather than assuming that a 4-row panel fits at 200%.
+        for _attempt in range(8):
+            natural = self.get_preferred_size()[1]
+            fit = min(1.0, area.width / max(1, natural.width),
+                      area.height / max(1, natural.height))
+            if fit >= 1.0:
+                break
+            self._apply_monitor_layout(area, self._layout_factor * fit * 0.98)
+            self._apply_style()
+            self._rebuild_tiles()
+            self.show_all()
         natural = self.get_preferred_size()[1]
         width, height = natural.width, natural.height
         self.resize(width, height)
         left = max(area.x, min(int(x - width / 2), area.x + area.width - width))
         top = max(area.y, min(int(y - height / 2), area.y + area.height - height))
         self.move(left, top)
-        self.present()
-        self._focus_keyboard()
+        if activate:
+            self.present()
+            self._focus_keyboard()
 
-    def _focus_keyboard(self):
-        # GTK cannot focus an override-redirect popup through present(). Give
-        # only this X11 window focus, without grabbing the keyboard globally.
+    def _remember_keyboard_focus(self):
         window = self.get_window()
         if not hasattr(window, "get_xid"):
             return
-        from Xlib import X, display, error
+        from Xlib import display, error
         try:
             if self._focus_display is None:
                 self._focus_display = display.Display()
-            window.get_display().sync()  # Map the GDK window before focusing it.
             current = self._focus_display.get_input_focus().focus
             if (self._return_focus is None and
                     getattr(current, "id", current) != window.get_xid()):
                 self._return_focus = current
+        except (error.XError, error.DisplayConnectionError):
+            pass
+
+    def _focus_keyboard(self):
+        # GTK cannot reliably focus an override-redirect popup through
+        # present(). Give only this window focus, without a keyboard grab.
+        window = self.get_window()
+        if not hasattr(window, "get_xid"):
+            return
+        from Xlib import X, error
+        self._remember_keyboard_focus()
+        if self._focus_display is None:
+            return
+        try:
+            window.get_display().sync()  # Map the GDK window before focusing it.
             target = self._focus_display.create_resource_object("window", window.get_xid())
             target.set_input_focus(X.RevertToParent, X.CurrentTime)
             self._focus_display.sync()
@@ -851,30 +908,46 @@ class QuickPanel(Gtk.Window):
         self._apply_style()
         self.queue_draw()
 
+    def refresh_layout(self):
+        if not self.get_visible():
+            return
+        if self.editing:
+            self._pending_layout = True
+            return
+        x, y = self.get_position()
+        width, height = self.get_size()
+        self.show_at(x + width / 2, y + height / 2, activate=False)
+
     def _apply_style(self):
         settings = Gtk.Settings.get_default()
         dark = (settings.get_property("gtk-application-prefer-dark-theme") or
                 "dark" in (settings.get_property("gtk-theme-name") or "").lower())
         identity = self._get_skin()
-        signature = (identity, bool(dark), self._tile_width)
+        signature = (identity, bool(dark), self._tile_width, self._layout_factor)
         if signature == self._theme_signature:
             return
         skin = resolve_skin(identity, bool(dark))
-        font = max(11, round(13 * self._tile_width / 84))
+        factor = self._layout_factor
+        scaled = lambda value: max(1, round(value * factor, 2))
+        font = scaled(max(11, round(13 * self._base_tile_width / 84)))
+        label_font = scaled(max(10, round(11 * self._base_tile_width / 84)))
         css = """
         #crossgestures-quick-panel { background: transparent; }
         #crossgestures-quick-panel .panel-card {
-          background: @background@; color: @text@; border: 1px solid @line@;
-          border-radius: @radius@px; padding: 12px;
-          box-shadow: 0 3px 9px rgba(0,0,0,0.14); font-size: @font@px;
+          background: @background@; color: @text@; border: @edge@px solid @line@;
+          border-radius: @radius@px; padding: @cardPadding@px;
+          box-shadow: 0 @shadowOffset@px @shadowRadius@px rgba(0,0,0,0.14); font-size: @font@px;
         }
         #crossgestures-quick-panel button {
           background: transparent; background-image: none; color: @text@;
-          border: 1px solid transparent; border-radius: @tileRadius@px;
-          box-shadow: none; text-shadow: none; padding: 5px;
+          border: @edge@px solid transparent; border-radius: @tileRadius@px;
+          box-shadow: none; text-shadow: none; padding: @tilePadding@px;
           min-width: 0; min-height: 0; transition: background 120ms ease;
         }
         #crossgestures-quick-panel .panel-tile { background: @tile@; border-color: @tileLine@; }
+        #crossgestures-quick-panel .panel-item-label {
+          font-size: @labelFont@px; min-height: @labelHeight@px;
+        }
         #crossgestures-quick-panel .panel-empty {
           color: @muted@; background: @empty@; border-color: @emptyLine@; border-style: @emptyStyle@;
         }
@@ -883,18 +956,30 @@ class QuickPanel(Gtk.Window):
         #crossgestures-quick-panel .panel-tile:hover { box-shadow: @underline@; }
         #crossgestures-quick-panel button:focus { border-color: @accent@; }
         #crossgestures-quick-panel .panel-header {
-          color: @headerText@; background: @header@; border-radius: 9px; padding: 0 3px 6px;
+          color: @headerText@; background: @header@; border-radius: @headerRadius@px;
+          padding: 0 @headerSide@px @headerBottom@px;
         }
         #crossgestures-quick-panel .panel-footer {
-          color: @muted@; font-size: 11px; border-top: 1px solid @line@;
-          padding: 9px 3px 0; margin-top: 8px;
+          color: @muted@; font-size: @footerFont@px; border-top: @edge@px solid @line@;
+          padding: @footerTop@px @headerSide@px 0; margin-top: @footerMargin@px;
         }
-        #crossgestures-quick-panel .panel-expand { padding: 5px 8px; color: @headerText@; }
+        #crossgestures-quick-panel .panel-expand {
+          padding: @tilePadding@px @expandSide@px; color: @headerText@;
+        }
+        #crossgestures-quick-panel .panel-navigation { margin-top: @footerMargin@px; }
+        #crossgestures-quick-panel button:disabled { color: @muted@; opacity: 0.5; }
         """
-        values = dict(skin, font=font,
+        values = dict(skin, font=font, labelFont=label_font, labelHeight=label_font * 3,
+                      edge=scaled(1), radius=scaled(skin["radius"]),
+                      tileRadius=scaled(skin["tileRadius"]),
+                      cardPadding=scaled(12), tilePadding=scaled(5),
+                      shadowOffset=scaled(3), shadowRadius=scaled(9),
+                      headerRadius=scaled(9), headerSide=scaled(3), headerBottom=scaled(6),
+                      footerFont=scaled(11), footerTop=scaled(9), footerMargin=scaled(8),
+                      expandSide=scaled(8),
                       emptyLine=skin["line"] if "id" in skin else skin["background"],
                       emptyStyle="dashed" if skin.get("emptyDashed") else "solid",
-                      underline=("inset 0 -2px " + skin["accent"]
+                      underline=("inset 0 -{0}px ".format(scaled(2)) + skin["accent"]
                                  if skin.get("underline") else "none"))
         for key, value in values.items():
             css = css.replace("@" + key + "@", str(value))
@@ -908,17 +993,112 @@ class QuickPanel(Gtk.Window):
         self._rebuild_tiles()
         self.show_at(x + width / 2, y + height / 2)
 
-    def _apply_monitor_layout(self, area):
+    def _refresh_saved_panel(self, config):
+        self.config = config
+        self._config_stamp = None
+        self._grid = None
+        if self.get_visible():
+            x, y = self.get_position()
+            width, height = self.get_size()
+            self.show_at(x + width / 2, y + height / 2, activate=False)
+
+    def _change_page(self, delta):
+        if self.editing or self.config is None:
+            return
+        page_id = panel_page(self.config)["id"]
+        try:
+            config = self.store.load()["config"]
+            current = panel_page(config, page_id)
+            index = config["pages"].index(current)
+            target = index + delta
+            if not 0 <= target < len(config["pages"]):
+                return
+            select_panel_page(config, config["pages"][target]["id"])
+            self.store.save(config)
+            self._refresh_saved_panel(config)
+        except ValueError as error:
+            self._error(str(error), self)
+
+    def _scroll_pages(self, _widget, event):
+        if self.editing:
+            return False
+        direction = event.direction
+        if direction in (Gdk.ScrollDirection.UP, Gdk.ScrollDirection.LEFT):
+            self._change_page(-1)
+        elif direction in (Gdk.ScrollDirection.DOWN, Gdk.ScrollDirection.RIGHT):
+            self._change_page(1)
+        elif direction == Gdk.ScrollDirection.SMOOTH:
+            valid, dx, dy = event.get_scroll_deltas()
+            if valid:
+                movement = dy if abs(dy) >= abs(dx) else dx
+                if self._scroll_delta * movement < 0:
+                    self._scroll_delta = 0.0
+                self._scroll_delta += movement
+                if abs(self._scroll_delta) >= 1.0:
+                    self._change_page(1 if self._scroll_delta > 0 else -1)
+                    self._scroll_delta = 0.0
+        return True
+
+    def _add_page(self, _button=None):
+        if self.editing:
+            return
+        try:
+            config = self.store.load()["config"]
+            page = add_panel_page(config)
+            select_panel_page(config, page["id"])
+            self.store.save(config)
+            self._refresh_saved_panel(config)
+        except ValueError as error:
+            self._error(str(error), self)
+
+    def _delete_page(self, _button=None):
+        if self.editing or len(self.config["pages"]) <= 1:
+            return
+        page_id = panel_page(self.config)["id"]
+        self._editing = True
+        self._begin_dialog_stack()
+        dialog = Gtk.MessageDialog(
+            message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE,
+            text="删除当前页及其中的所有快捷项？")
+        _configure_modal_child(dialog, self)
+        dialog.add_buttons("取消", Gtk.ResponseType.CANCEL,
+                           "删除", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        try:
+            if dialog.run() == Gtk.ResponseType.OK:
+                config = self.store.load()["config"]
+                remove_panel_page(config, page_id)
+                self.store.save(config)
+                self._refresh_saved_panel(config)
+        except ValueError as error:
+            self._error(str(error), self)
+        finally:
+            dialog.destroy()
+            self._editing = False
+            self._end_dialog_stack()
+
+    def _apply_monitor_layout(self, area, factor=None):
         # GTK coordinates are logical pixels, so work from the monitor's
         # logical short edge. Small screens shrink the 4x4 grid while large
         # unscaled screens gain a moderate enlargement; desktop scaling is
         # already accounted for by GDK.
-        signature = panel_layout_for_area(area.width, area.height)
+        base = panel_layout_for_area(area.width, area.height)
+        if factor is None:
+            percent = self._get_scale()
+            if isinstance(percent, bool) or not isinstance(percent, (int, float)):
+                percent = 100
+            factor = max(50, min(200, percent)) / 100.0
+        layout = tuple(max(1, int(round(value * factor))) for value in base)
+        signature = layout + (factor,)
         if signature == self._layout_signature:
             return
         self._layout_signature = signature
+        self._layout_factor = factor
+        self._base_tile_width = base[0]
+        self._content_spacing = max(1, round(max(4, round(base[3] * 0.75)) * factor))
+        self._empty_icon_size = max(1, round(max(16, base[2] // 2) * factor))
         (self._tile_width, self._tile_height, self._icon_size,
-         self._grid_spacing, border) = signature
+         self._grid_spacing, border) = layout
         self.set_border_width(border)
         if self._grid is not None:
             self._config_changed = True
@@ -931,8 +1111,9 @@ class QuickPanel(Gtk.Window):
                         column_spacing=self._grid_spacing)
         grid.set_column_homogeneous(True)
         grid.set_row_homogeneous(True)
-        rows = visible_panel_rows(self.config["slots"], self._expanded)
-        for index, item in enumerate(self.config["slots"][:rows * 4]):
+        slots = panel_slots(self.config)
+        rows = visible_panel_rows(slots, self._expanded)
+        for index, item in enumerate(slots[:rows * 4]):
             button = self._tile(index, item)
             grid.attach(button, index % 4, index // 4, 1, 1)
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -947,9 +1128,35 @@ class QuickPanel(Gtk.Window):
         header.pack_end(expand, False, False, 0)
         card.pack_start(header, False, False, 0)
         card.pack_start(grid, False, False, 0)
+        pages = self.config["pages"]
+        current_index = pages.index(panel_page(self.config))
+        navigation = Gtk.Box(spacing=self._grid_spacing)
+        navigation.get_style_context().add_class("panel-navigation")
+        previous = Gtk.Button(label="‹")
+        previous.set_tooltip_text("上一页")
+        previous.set_sensitive(current_index > 0)
+        previous.connect("clicked", lambda _button: self._change_page(-1))
+        following = Gtk.Button(label="›")
+        following.set_tooltip_text("下一页")
+        following.set_sensitive(current_index + 1 < len(pages))
+        following.connect("clicked", lambda _button: self._change_page(1))
+        page_label = Gtk.Label(label="{0} / {1}".format(current_index + 1, len(pages)))
+        add_page = Gtk.Button(label="＋")
+        add_page.set_tooltip_text("新增空白页")
+        add_page.connect("clicked", self._add_page)
+        delete_page = Gtk.Button(label="删除页")
+        delete_page.set_sensitive(len(pages) > 1)
+        delete_page.connect("clicked", self._delete_page)
+        for control in (previous, page_label, following):
+            navigation.pack_start(control, False, False, 0)
+        navigation.pack_end(delete_page, False, False, 0)
+        navigation.pack_end(add_page, False, False, 0)
+        card.pack_start(navigation, False, False, 0)
+        self._page_previous, self._page_next = previous, following
+        self._page_label, self._page_delete = page_label, delete_page
         footer = Gtk.Box()
         footer.get_style_context().add_class("panel-footer")
-        count = sum(item is not None for item in self.config["slots"])
+        count = sum(item is not None for item in slots)
         footer.pack_start(Gtk.Label(label="{0} 个快捷项".format(count)), False, False, 0)
         footer.pack_end(Gtk.Label(label="Esc 关闭"), False, False, 0)
         card.pack_start(footer, False, False, 0)
@@ -1017,7 +1224,7 @@ class QuickPanel(Gtk.Window):
         button.set_size_request(self._tile_width, self._tile_height)
         box = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
-            spacing=max(4, int(round(self._grid_spacing * 0.75))))
+            spacing=self._content_spacing)
         if item:
             box.pack_start(
                 _icon_widget(item, size=self._icon_size,
@@ -1027,13 +1234,16 @@ class QuickPanel(Gtk.Window):
                                  if item["type"] == "url" else None)),
                 True, True, 0)
             label = Gtk.Label(label=item["label"])
-            label.set_ellipsize(3)
-            # An ellipsized label still advertises its natural text width
-            # unless max-width-chars is constrained. Keep the request tiny so
-            # the fixed tile request owns the column width; GTK may allocate
-            # the full tile and Pango then shows as many characters as fit.
+            label.get_style_context().add_class("panel-item-label")
+            label.set_ellipsize(Pango.EllipsizeMode.END)
+            label.set_line_wrap(True)
+            label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            label.set_lines(2)
+            label.set_justify(Gtk.Justification.CENTER)
+            # Keep the tile in charge of width even for unbroken filenames.
+            # Pango uses at most two lines, then ellipsizes; the tooltip keeps
+            # the original full name available without stretching the grid.
             label.set_max_width_chars(1)
-            label.set_single_line_mode(True)
             label.set_hexpand(True)
             box.pack_start(label, False, False, 0)
             details = (item.get("description") or
@@ -1042,7 +1252,7 @@ class QuickPanel(Gtk.Window):
         else:
             button.get_style_context().add_class("panel-empty")
             image = Gtk.Image.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU)
-            image.set_pixel_size(max(16, self._icon_size // 2))
+            image.set_pixel_size(self._empty_icon_size)
             image.set_opacity(0.65)
             box.pack_start(image, True, True, 0)
             box.pack_start(Gtk.Label(label="添加"), False, False, 0)
@@ -1050,25 +1260,33 @@ class QuickPanel(Gtk.Window):
         button.add(box)
         button.drag_dest_set(
             Gtk.DestDefaults.ALL, [_URI_LIST_TARGET], Gdk.DragAction.COPY)
-        button.connect("drag-data-received", self._tile_drop_received, index)
-        button.connect("button-press-event", self._tile_press, index, item)
+        page_id = panel_page(self.config)["id"]
+        button.connect("drag-data-received", self._tile_drop_received, index, page_id)
+        button.connect("button-press-event", self._tile_press, index, item, page_id)
         if item:
             button.connect("clicked", self._execute, item)
         return button
 
     def _tile_drop_received(self, _button, context, _x, _y, selection_data,
-                            _info, time, index):
+                            _info, time, index, page_id=None):
         uris = selection_data.get_uris()
         if context is not None:
             context.finish(bool(uris), False, time)
-        self._apply_drop(index, uris)
+        self._apply_drop(index, uris, page_id=page_id)
 
-    def _apply_drop(self, index, uris, desktop_lookup=None):
+    def _apply_drop(self, index, uris, desktop_lookup=None, page_id=None):
         # Mirrors the Windows panel: the drop slot must be free, additional
         # URIs fill the following free slots, and nothing is overwritten.
         if self.config is None or not uris:
             return
-        if self.config["slots"][index] is not None:
+        page_id = page_id or panel_page(self.config)["id"]
+        try:
+            config = self.store.load()["config"]
+            slots = panel_slots(config, page_id)
+        except ValueError as error:
+            self._error(str(error), self)
+            return
+        if slots[index] is not None:
             self._error("第 {0} 个格子已配置：请先右键删除，或拖到空格子。".format(
                 index + 1))
             return
@@ -1078,7 +1296,7 @@ class QuickPanel(Gtk.Window):
         slot = index
         added = 0
         for uri in uris:
-            while slot < PANEL_SLOT_COUNT and self.config["slots"][slot] is not None:
+            while slot < PANEL_SLOT_COUNT and slots[slot] is not None:
                 slot += 1
             if slot >= PANEL_SLOT_COUNT:
                 self._error("没有更多空格子可以放置拖入的目标。")
@@ -1087,21 +1305,20 @@ class QuickPanel(Gtk.Window):
             if item is None:
                 self._error("无法识别拖入的目标：{0}".format(uri))
                 continue
-            self.config["slots"][slot] = item
+            slots[slot] = item
             slot += 1
             added += 1
         if not added:
             return
-        self.store.save(self.config)
-        x, y = self.get_position()
-        self.show_at(x + self.get_size()[0] / 2, y + self.get_size()[1] / 2)
+        self.store.save(config)
+        self._refresh_saved_panel(config)
 
     @property
     def editing(self):
         # 供 X11 后端查询：编辑对话框/右键菜单打开期间手势全局可用。
         return self._editing or self._dialog_active
 
-    def _tile_press(self, button, event, index, item):
+    def _tile_press(self, button, event, index, item, page_id=None):
         if event.button != 3 and not (event.button == 1 and item is None):
             return False
         self._editing = True
@@ -1111,12 +1328,12 @@ class QuickPanel(Gtk.Window):
             edit = Gtk.MenuItem(label="编辑")
             edit.connect(
                 "activate", lambda _item:
-                QuickPanel._run_menu_action(self, self._edit, index))
+                QuickPanel._run_menu_action(self, self._edit, index, None, page_id))
             menu.append(edit)
             delete = Gtk.MenuItem(label="删除")
             delete.connect(
                 "activate", lambda _item:
-                QuickPanel._run_menu_action(self, self._delete, index))
+                QuickPanel._run_menu_action(self, self._delete, index, page_id))
             menu.append(delete)
         else:
             for item_type in PANEL_ITEM_TYPES:
@@ -1125,7 +1342,7 @@ class QuickPanel(Gtk.Window):
                     "activate",
                     lambda _item, selected_type=item_type:
                     QuickPanel._run_menu_action(
-                        self, self._edit, index, selected_type))
+                        self, self._edit, index, selected_type, page_id))
                 menu.append(create)
         menu.show_all()
         menu.connect("deactivate", self._menu_deactivated)
@@ -1167,28 +1384,38 @@ class QuickPanel(Gtk.Window):
         self._dialog_active = False
         self.set_keep_above(True)
         if self.get_visible():
+            if self._pending_layout:
+                self.refresh_layout()
             self.present()
             self._focus_keyboard()
 
-    def _edit(self, index, initial_type=None):
+    def _edit(self, index, initial_type=None, page_id=None):
+        page_id = page_id or panel_page(self.config)["id"]
+        try:
+            item = panel_slots(self.store.load()["config"], page_id)[index]
+        except ValueError as error:
+            self._editing = False
+            self._error(str(error), self)
+            return
         self._editing = True
         self._begin_dialog_stack()
         try:
             dialog = PanelItemDialog(
-                self, index, self.config["slots"][index],
+                self, index, item,
                 initial_type=initial_type)
             response = dialog.run()
             if response == Gtk.ResponseType.REJECT:
                 dialog.destroy()
-                self._delete(index)
+                self._delete(index, page_id)
                 return
             while response == Gtk.ResponseType.OK:
                 try:
-                    self.config["slots"][index] = dialog.result_item()
-                    self.store.save(self.config)
+                    item = dialog.result_item()
+                    config = self.store.load()["config"]
+                    panel_slots(config, page_id)[index] = item
+                    self.store.save(config)
                     dialog.destroy()
-                    x, y = self.get_position()
-                    self.show_at(x + self.get_size()[0] / 2, y + self.get_size()[1] / 2)
+                    self._refresh_saved_panel(config)
                     return
                 except ValueError as error:
                     message = Gtk.MessageDialog(
@@ -1203,11 +1430,15 @@ class QuickPanel(Gtk.Window):
             self._editing = False
             self._end_dialog_stack()
 
-    def _delete(self, index):
-        self.config["slots"][index] = None
-        self.store.save(self.config)
-        x, y = self.get_position()
-        self.show_at(x + self.get_size()[0] / 2, y + self.get_size()[1] / 2)
+    def _delete(self, index, page_id=None):
+        page_id = page_id or panel_page(self.config)["id"]
+        try:
+            config = self.store.load()["config"]
+            panel_slots(config, page_id)[index] = None
+            self.store.save(config)
+            self._refresh_saved_panel(config)
+        except ValueError as error:
+            self._error(str(error), self)
 
     def _execute(self, _button, item):
         self.close_panel()

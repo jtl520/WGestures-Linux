@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace WGestures.App.QuickPanel
 {
@@ -62,63 +63,90 @@ namespace WGestures.App.QuickPanel
         }
     }
 
+    internal sealed class PanelPage
+    {
+        [JsonProperty("id")] public string Id { get; set; }
+        [JsonProperty("name")] public string Name { get; set; }
+        [JsonProperty("slots")] public List<PanelItem> Slots { get; set; }
+    }
+
     internal sealed class PanelConfig
     {
-        public const int Schema = 1;
+        public const int Schema = 2;
         public const int SlotCount = 16;
+        [JsonProperty("schemaVersion")] public int SchemaVersion { get; set; }
+        [JsonProperty("activePageId")] public string ActivePageId { get; set; }
+        [JsonProperty("pages")] public List<PanelPage> Pages { get; set; }
+        [JsonIgnore] public PanelPage ActivePage { get { return Pages.First(p => p.Id == ActivePageId); } }
+        [JsonIgnore] public List<PanelItem> Slots { get { return ActivePage.Slots; } }
 
-        [JsonProperty("schemaVersion")]
-        public int SchemaVersion { get; set; }
-
-        [JsonProperty("slots")]
-        public List<PanelItem> Slots { get; set; }
+        public static PanelPage NewPage(string id, string name)
+        {
+            return new PanelPage { Id = id, Name = name,
+                Slots = Enumerable.Repeat<PanelItem>(null, SlotCount).ToList() };
+        }
 
         public static PanelConfig Empty()
         {
-            return new PanelConfig
-            {
-                SchemaVersion = Schema,
-                Slots = Enumerable.Repeat<PanelItem>(null, SlotCount).ToList()
-            };
+            return new PanelConfig { SchemaVersion = Schema, ActivePageId = "page-1",
+                Pages = new List<PanelPage> { NewPage("page-1", "第 1 页") } };
+        }
+
+        internal static string UniqueId(string candidate, ISet<string> reserved)
+        {
+            var result = candidate;
+            for (var suffix = 2; reserved.Contains(result); suffix++) result = candidate + "-" + suffix;
+            reserved.Add(result);
+            return result;
         }
 
         public static PanelConfig Normalize(PanelConfig source, IList<string> warnings = null)
         {
-            if (source == null || source.SchemaVersion != Schema)
-                throw new InvalidDataException("不支持的面板配置版本。");
-            if (source.Slots == null)
-                throw new InvalidDataException("面板 slots 必须是数组。");
-            var result = Empty();
-            var ids = new HashSet<string>(StringComparer.Ordinal);
-            for (var index = 0; index < SlotCount; index++)
+            if (source == null) throw new InvalidDataException("面板配置必须是对象。");
+            if (source.SchemaVersion != Schema) throw new NotSupportedException("不支持的面板配置版本。");
+            if (source.Pages == null || source.Pages.Count == 0 || source.Pages.Any(p => p == null || p.Slots == null))
+                throw new InvalidDataException("面板 pages 必须是非空数组，每页必须包含 slots 数组。");
+            var reservedPages = new HashSet<string>(source.Pages.Select(p => (p.Id ?? "").Trim()), StringComparer.Ordinal);
+            var seenPages = new HashSet<string>(StringComparer.Ordinal);
+            var result = new PanelConfig { SchemaVersion = Schema, Pages = new List<PanelPage>() };
+            for (var pageIndex = 0; pageIndex < source.Pages.Count; pageIndex++)
             {
-                var item = index < source.Slots.Count ? source.Slots[index] : null;
-                if (item == null) continue;
-                string reason;
-                if (!TryValidate(item, out reason))
+                var page = source.Pages[pageIndex];
+                var id = (page.Id ?? "").Trim();
+                if (id.Length == 0 || !seenPages.Add(id)) id = UniqueId("page-" + (pageIndex + 1), reservedPages);
+                seenPages.Add(id);
+                var normalizedPage = NewPage(id, string.IsNullOrWhiteSpace(page.Name) ? "第 " + (pageIndex + 1) + " 页" : page.Name.Trim());
+                var reservedItems = new HashSet<string>(page.Slots.Where(i => i != null).Select(i => (i.Id ?? "").Trim()), StringComparer.Ordinal);
+                var seenItems = new HashSet<string>(StringComparer.Ordinal);
+                for (var index = 0; index < SlotCount; index++)
                 {
-                    if (warnings != null)
-                        warnings.Add("已忽略第 " + (index + 1) + " 个面板格子：" + reason);
-                    continue;
+                    var item = index < page.Slots.Count ? page.Slots[index] : null;
+                    if (item == null) continue;
+                    string reason;
+                    if (!TryValidate(item, out reason))
+                    {
+                        if (warnings != null) warnings.Add("已忽略第 " + (pageIndex + 1) + " 页第 " + (index + 1) + " 个格子：" + reason);
+                        continue;
+                    }
+                    var normalized = item.Clone();
+                    normalized.Id = (normalized.Id ?? string.Empty).Trim();
+                    if (normalized.Id.Length == 0 || !seenItems.Add(normalized.Id))
+                        normalized.Id = UniqueId("slot-" + (index + 1), reservedItems);
+                    seenItems.Add(normalized.Id);
+                    normalized.Type = normalized.Type.Trim();
+                    normalized.Target = normalized.Target.Trim();
+                    normalized.Label = (normalized.Label ?? string.Empty).Trim();
+                    normalized.Description = TrimOrNull(normalized.Description);
+                    normalized.Arguments = TrimOrNull(normalized.Arguments);
+                    normalized.WorkingDirectory = TrimOrNull(normalized.WorkingDirectory);
+                    normalized.Browser = TrimOrNull(normalized.Browser);
+                    if (normalized.Label.Length == 0) normalized.Label = DefaultLabel(normalized.Type, normalized.Target);
+                    normalizedPage.Slots[index] = normalized;
                 }
-                var normalized = item.Clone();
-                normalized.Id = (normalized.Id ?? string.Empty).Trim();
-                if (normalized.Id.Length == 0 || ids.Contains(normalized.Id))
-                    normalized.Id = "slot-" + (index + 1);
-                ids.Add(normalized.Id);
-                normalized.Type = normalized.Type.Trim();
-                normalized.Target = normalized.Target.Trim();
-                normalized.Label = (normalized.Label ?? string.Empty).Trim();
-                normalized.Description = TrimOrNull(normalized.Description);
-                normalized.Arguments = TrimOrNull(normalized.Arguments);
-                normalized.WorkingDirectory = TrimOrNull(normalized.WorkingDirectory);
-                normalized.Browser = TrimOrNull(normalized.Browser);
-                if (normalized.Label.Length == 0)
-                    normalized.Label = DefaultLabel(normalized.Type, normalized.Target);
-                result.Slots[index] = normalized;
+                if (page.Slots.Count != SlotCount && warnings != null) warnings.Add("第 " + (pageIndex + 1) + " 页格子数量已调整为 16 个。");
+                result.Pages.Add(normalizedPage);
             }
-            if (source.Slots.Count != SlotCount && warnings != null)
-                warnings.Add("面板格子数量已调整为 16 个。");
+            result.ActivePageId = result.Pages.Any(p => p.Id == source.ActivePageId) ? source.ActivePageId : result.Pages[0].Id;
             return result;
         }
 
@@ -227,60 +255,113 @@ namespace WGestures.App.QuickPanel
                 Save(empty, false);
                 return empty;
             }
+            // A read/access failure is not corrupt content and must not trigger recovery.
+            var original = File.ReadAllBytes(Path);
             try
             {
-                return ReadAndNormalize(Path, warnings);
+                return ReadAndNormalize(original, warnings);
             }
-            catch (Exception primary) when (primary is IOException || primary is JsonException || primary is InvalidDataException)
+            catch (Exception primary) when (primary is JsonException || primary is InvalidDataException)
             {
+                // Keep every original byte, including valid pages alongside a bad page.
+                // If preservation fails, propagate the error without replacing the source.
+                PreserveInvalid(original);
                 var backup = Path + ".bak";
                 if (File.Exists(backup))
                 {
-                    try
+                    PanelConfig recovered = null;
+                    try { recovered = ReadAndNormalize(File.ReadAllBytes(backup), warnings); }
+                    catch (Exception error) when (error is JsonException || error is InvalidDataException) { }
+                    if (recovered != null)
                     {
-                        var recovered = ReadAndNormalize(backup, warnings);
-                        if (warnings != null) warnings.Insert(0, "面板主配置损坏，已从备份恢复：" + primary.Message);
-                        Save(recovered, false);
+                        if (warnings != null) warnings.Insert(0, "面板主配置损坏，已保留原文并从备份恢复：" + primary.Message);
+                        SaveCore(recovered, false, original);
                         return recovered;
                     }
-                    catch (Exception) { }
                 }
-                if (warnings != null) warnings.Add("面板配置损坏，已恢复为空面板：" + primary.Message);
+                if (warnings != null) warnings.Add("面板配置损坏，已保留原文并恢复为空面板：" + primary.Message);
                 var empty = PanelConfig.Empty();
-                Save(empty, false);
+                SaveCore(empty, false, original);
                 return empty;
+            }
+        }
+
+        private void PreserveInvalid(byte[] original)
+        {
+            var preserved = Path + ".invalid-" + Guid.NewGuid().ToString("N");
+            using (var stream = new FileStream(preserved, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(original, 0, original.Length);
+                stream.Flush(true);
             }
         }
 
         public void Save(PanelConfig config, bool createBackup = true)
         {
+            SaveCore(config, createBackup, null);
+        }
+
+        private void SaveCore(PanelConfig config, bool createBackup, byte[] alreadyPreserved)
+        {
             var normalized = PanelConfig.Normalize(config);
             var directory = System.IO.Path.GetDirectoryName(Path);
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-            if (createBackup && File.Exists(Path))
+            if (File.Exists(Path))
             {
-                try
+                var existing = File.ReadAllBytes(Path);
+                bool valid = true;
+                // Unsupported versions deliberately escape: a stale UI may not overwrite them.
+                try { ReadAndNormalize(existing, null); }
+                catch (Exception error) when (error is JsonException || error is InvalidDataException)
                 {
-                    ReadAndNormalize(Path, null);
-                    File.Copy(Path, Path + ".bak.tmp", true);
-                    if (File.Exists(Path + ".bak")) File.Delete(Path + ".bak");
-                    File.Move(Path + ".bak.tmp", Path + ".bak");
+                    valid = false;
+                    if (alreadyPreserved == null || !existing.SequenceEqual(alreadyPreserved)) PreserveInvalid(existing);
                 }
-                catch (Exception) { }
+                if (createBackup && valid)
+                {
+                    var temporaryBackup = Path + ".bak." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        File.WriteAllBytes(temporaryBackup, existing);
+                        if (File.Exists(Path + ".bak")) File.Replace(temporaryBackup, Path + ".bak", null);
+                        else File.Move(temporaryBackup, Path + ".bak");
+                    }
+                    finally { if (File.Exists(temporaryBackup)) File.Delete(temporaryBackup); }
+                }
             }
-            var temporary = Path + ".tmp";
-            File.WriteAllText(temporary,
-                JsonConvert.SerializeObject(normalized, Formatting.Indented) + Environment.NewLine,
-                new UTF8Encoding(false));
-            if (File.Exists(Path)) File.Replace(temporary, Path, null);
-            else File.Move(temporary, Path);
+            var temporary = Path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary,
+                    JsonConvert.SerializeObject(normalized, Formatting.Indented) + Environment.NewLine,
+                    new UTF8Encoding(false));
+                if (File.Exists(Path)) File.Replace(temporary, Path, null);
+                else File.Move(temporary, Path);
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
 
-        private static PanelConfig ReadAndNormalize(string path, IList<string> warnings)
+        private static PanelConfig ReadAndNormalize(byte[] bytes, IList<string> warnings)
         {
-            var source = JsonConvert.DeserializeObject<PanelConfig>(
-                File.ReadAllText(path, Encoding.UTF8));
-            return PanelConfig.Normalize(source, warnings);
+            string text;
+            using (var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, true)) text = reader.ReadToEnd();
+            var root = JObject.Parse(text);
+            var version = root["schemaVersion"];
+            if (version == null || version.Type != JTokenType.Integer)
+                throw new InvalidDataException("面板 schemaVersion 必须是整数。");
+            if (!JToken.DeepEquals(version, new JValue(1)) && !JToken.DeepEquals(version, new JValue(2)))
+                throw new NotSupportedException("不支持的面板配置版本：" + version);
+            if ((int)version == 1)
+            {
+                if (!(root["slots"] is JArray)) throw new InvalidDataException("面板 slots 必须是数组。");
+                var migrated = PanelConfig.Empty();
+                migrated.Pages[0].Slots = root["slots"].ToObject<List<PanelItem>>();
+                return PanelConfig.Normalize(migrated, warnings);
+            }
+            var pages = root["pages"] as JArray;
+            if (pages == null || pages.Count == 0 || pages.Any(page => !(page is JObject) || !(page["slots"] is JArray)))
+                throw new InvalidDataException("面板 pages 必须是非空数组，每页必须包含 slots 数组。");
+            return PanelConfig.Normalize(root.ToObject<PanelConfig>(), warnings);
         }
     }
 }

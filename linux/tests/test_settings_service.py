@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from wgestures.config import create_default_config
-from wgestures.settings import DEFAULTS
+from wgestures.settings import DEFAULTS, Settings
 from wgestures.settings_service import SettingsService
 from wgestures.storage import ConfigStore
 
@@ -122,6 +122,43 @@ class SettingsServiceTests(unittest.TestCase):
         snapshot = self.change("reset")
         self.assertEqual("gesture-copy", snapshot["profiles"][0]["gestures"][0]["id"])
         self.assertEqual(7, snapshot["settings"]["path-width"])
+
+    def test_panel_scale_accepts_percentages_without_rewriting_gestures(self):
+        self.assertEqual(100, self.service.snapshot()["settings"]["panel-scale"])
+        original = Path(self.store.path).read_bytes()
+        for percent in (50, 75, 100, 125, 200):
+            result = self.change("setting", key="panel-scale", value=percent)
+            self.assertEqual(percent, result["settings"]["panel-scale"])
+            self.assertIsInstance(self.settings.get("panel-scale"), int)
+        for invalid in (49, 201, 100.5, "125", True, None, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                self.change("setting", key="panel-scale", value=invalid)
+        self.assertEqual(200, self.settings.get("panel-scale"))
+        self.assertEqual(original, Path(self.store.path).read_bytes())
+
+    def test_panel_default_expanded_is_boolean_and_preserves_gestures(self):
+        self.assertIs(False, self.service.snapshot()["settings"]["panel-default-expanded"])
+        original = Path(self.store.path).read_bytes()
+        for value in (True, False, True):
+            result = self.change("setting", key="panel-default-expanded", value=value)
+            self.assertIs(value, result["settings"]["panel-default-expanded"])
+        for invalid in (0, 1, "true", "false", None, []):
+            with self.assertRaises(ValueError):
+                self.change("setting", key="panel-default-expanded", value=invalid)
+        reloaded = SettingsService(self.store, self.settings)
+        self.assertIs(True, reloaded.snapshot()["settings"]["panel-default-expanded"])
+        self.assertEqual(original, Path(self.store.path).read_bytes())
+
+    def test_older_schema_defaults_new_scale_and_reports_save_failure(self):
+        settings = Settings.__new__(Settings)
+        settings._fallback = copy.deepcopy(DEFAULTS)
+        settings._settings = object()  # Any attempted Gio call would fail.
+        settings._schema = type("OldSchema", (), {"has_key": lambda _self, _key: False})()
+        self.assertEqual(100, settings.get("panel-scale"))
+        self.assertIsNone(settings.connect("panel-scale", lambda: None))
+        with self.assertRaisesRegex(ValueError, "重新安装"):
+            settings.set("panel-scale", 125)
+        self.assertEqual(100, settings.get("panel-scale"))
 
     def test_recognition_uses_current_direction_mode(self):
         self.assertEqual(["up", "right"], self.service.recognize([[0, 100], [0, 70], [0, 40], [40, 40]])["directions"])

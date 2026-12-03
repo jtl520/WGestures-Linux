@@ -17,13 +17,19 @@ namespace WGestures.App.Gui.Windows
         private readonly WebView2 web;
         private readonly string entryUri;
         private bool starting;
+        private FlowLayoutPanel startupError;
 
         public static bool IsAvailable()
         {
-            if (Environment.GetEnvironmentVariable("CROSSGESTURES_LEGACY_SETTINGS") == "1") return false;
             if (!File.Exists(Path.Combine(Application.StartupPath, "settings-ui", "index.html"))) return false;
-            try { return !string.IsNullOrWhiteSpace(CoreWebView2Environment.GetAvailableBrowserVersionString()); }
+            try { return !string.IsNullOrWhiteSpace(CoreWebView2Environment.GetAvailableBrowserVersionString(GetBrowserExecutableFolder())); }
             catch (Exception) { return false; }
+        }
+
+        private static string GetBrowserExecutableFolder()
+        {
+            var folder = Environment.GetEnvironmentVariable("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER");
+            return string.IsNullOrWhiteSpace(folder) ? null : folder;
         }
 
         public SharedSettingsForm(SettingsFormController controller)
@@ -51,9 +57,11 @@ namespace WGestures.App.Gui.Windows
         {
             if (starting) return;
             starting = true;
+            if (startupError != null) { Controls.Remove(startupError); startupError.Dispose(); startupError = null; }
+            web.Visible = true;
             try
             {
-                var environment = await CoreWebView2Environment.CreateAsync(null,
+                var environment = await CoreWebView2Environment.CreateAsync(GetBrowserExecutableFolder(),
                     Path.Combine(AppSettings.UserDataDirectory, "SettingsWebView"));
                 await web.EnsureCoreWebView2Async(environment);
                 var core = web.CoreWebView2;
@@ -73,18 +81,14 @@ namespace WGestures.App.Gui.Windows
             catch (Exception error)
             {
                 web.Visible = false;
-                var panel = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(32), FlowDirection = FlowDirection.TopDown };
-                panel.Controls.Add(new Label { Text = "共享设置界面暂时无法启动：" + error.Message, AutoSize = true, MaximumSize = new Size(760, 0) });
-                var fallback = new Button { Text = "打开兼容设置", AutoSize = true };
-                fallback.Click += (sender, args) => ShowLegacy();
-                panel.Controls.Add(fallback); Controls.Add(panel); panel.BringToFront();
+                startupError = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(32), FlowDirection = FlowDirection.TopDown };
+                startupError.Controls.Add(new Label { Text = "设置页面无法启动。请重新运行 CrossGestures 离线安装包修复界面运行库，然后重试。", AutoSize = true, MaximumSize = new Size(760, 0) });
+                startupError.Controls.Add(new Label { Text = error.Message, AutoSize = true, MaximumSize = new Size(760, 0) });
+                var retry = new Button { Text = "重试", AutoSize = true };
+                retry.Click += async (sender, args) => await InitializeAsync();
+                startupError.Controls.Add(retry); Controls.Add(startupError); startupError.BringToFront();
             }
-        }
-
-        private void ShowLegacy()
-        {
-            using (var form = new SettingsForm(controller)) form.ShowDialog(this);
-            controller.Config.Save(); controller.IntentStore.Save();
+            finally { starting = false; }
         }
 
         private void MessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs args)
@@ -108,7 +112,22 @@ namespace WGestures.App.Gui.Windows
         {
             if (method == "snapshot") return service.Snapshot();
             if (method == "recognize") return service.Recognize(parameters["points"] as JArray);
-            if (method == "legacy") { ShowLegacy(); return null; }
+            if (method == "fullExport")
+            {
+                using (var dialog = new SaveFileDialog { Filter = "CrossGestures 完整备份|*.wgb", FileName = "CrossGestures.wgb", DefaultExt = "wgb" })
+                {
+                    if (dialog.ShowDialog(this) != DialogResult.OK) return null;
+                    return new JObject { ["message"] = service.ExportFull(dialog.FileName) };
+                }
+            }
+            if (method == "fullImportPreview")
+            {
+                using (var dialog = new OpenFileDialog { Filter = "CrossGestures 完整备份|*.wgb", CheckFileExists = true })
+                {
+                    if (dialog.ShowDialog(this) != DialogResult.OK) return null;
+                    return service.PrepareFullImport(dialog.FileName);
+                }
+            }
             if (method == "export")
             {
                 using (var dialog = new SaveFileDialog { Filter = "CrossGestures 配置|*.cgestures", FileName = "CrossGestures.cgestures", DefaultExt = "cgestures" })

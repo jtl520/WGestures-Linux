@@ -14,6 +14,7 @@ using WGestures.Common.OsSpecific.Windows;
 using WGestures.Core;
 using WGestures.Core.Commands;
 using WGestures.Core.Commands.Impl;
+using WindowsInput.Native;
 
 namespace WGestures.App.Gui.Windows
 {
@@ -24,6 +25,8 @@ namespace WGestures.App.Gui.Windows
         private readonly SettingsFormController controller;
         private ConfigAndGestures pendingImport;
         private string importToken;
+        private ConfigAndGestures pendingFullImport;
+        private string fullImportToken;
         private static readonly string[] Directions = { "up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left" };
         private static readonly string[] Operations = { "toggle-maximized", "minimize", "close", "toggle-above", "dock-left", "dock-right" };
         private static readonly Dictionary<string, GestureTriggerButton> Buttons = new Dictionary<string, GestureTriggerButton>
@@ -67,6 +70,8 @@ namespace WGestures.App.Gui.Windows
                 ["middle-panel-enabled"] = c.MiddlePanelEnabled,
                 ["panel-skin"] = PanelSkins.IsValid(c.Config.Get(ConfigKeys.PanelSkin, "system"))
                     ? c.Config.Get(ConfigKeys.PanelSkin, "system") : "system",
+                ["panel-scale"] = QuickPanelForm.NormalizeScalePercent(c.Config.Get<object>(ConfigKeys.PanelScale, 100)),
+                ["panel-default-expanded"] = c.Config.Get(ConfigKeys.PanelDefaultExpanded, false),
                 ["direction-mode"] = c.GestureParserEnable8DirGesture ? 8 : 4,
                 ["start-threshold"] = c.PathTrackerInitialValidMove,
                 ["path-color"] = ToHex(c.GestureViewMainPathColor),
@@ -80,12 +85,44 @@ namespace WGestures.App.Gui.Windows
                 ["initial-timeout-enabled"] = c.PathTrackerInitialStayTimeout,
                 ["initial-timeout"] = c.PathTrackerInitalStayTimeoutMillis,
                 ["stay-timeout-enabled"] = c.PathTrackerStayTimeout,
-                ["stay-timeout"] = c.PathTrackerStayTimeoutMillis
+                ["stay-timeout"] = c.PathTrackerStayTimeoutMillis,
+                ["win-key-gesturing"] = c.PathTrackerEnableWinKeyGesturing,
+                ["x-path-color"] = ToHex(c.GestureVieXBtnMainColor),
+                ["hot-corners-enabled"] = c.GestureParserEnableHotCorners,
+                ["edge-gestures-enabled"] = c.GestureParserEnableRubEdges,
+                ["pause-shortcut"] = PauseShortcut()
             };
+        }
+
+        private string PauseShortcut()
+        {
+            var hotkey = controller.PauseResumeHotkey;
+            if (!hotkey.HasValue) return "";
+            var parts = new List<string>();
+            var m = hotkey.Value.modifiers;
+            if ((m & GlobalHotKeyManager.ModifierKeys.Control) != 0) parts.Add("Ctrl");
+            if ((m & GlobalHotKeyManager.ModifierKeys.Shift) != 0) parts.Add("Shift");
+            if ((m & GlobalHotKeyManager.ModifierKeys.Alt) != 0) parts.Add("Alt");
+            if ((m & GlobalHotKeyManager.ModifierKeys.Win) != 0) parts.Add("Win");
+            var key = hotkey.Value.key.ToString();
+            if (key.Length == 2 && key[0] == 'D' && Char.IsDigit(key[1])) key = key.Substring(1);
+            parts.Add(key); return String.Join("+", parts);
         }
 
         private static JObject ActionSnapshot(AbstractCommand command)
         {
+            if (command == null) return new JObject { ["type"] = "NoopAction" };
+            var cmd = command as CmdCommand;
+            if (cmd != null) return new JObject { ["type"] = "CmdAction", ["command"] = cmd.Code ?? "", ["showWindow"] = cmd.ShowWindow, ["autoSetWorkingDir"] = cmd.AutoSetWorkingDir };
+            var text = command as SendTextCommand;
+            if (text != null) return new JObject { ["type"] = "TextAction", ["command"] = text.Text ?? "" };
+            var script = command as ScriptCommand;
+            if (script != null) return new JObject { ["type"] = "ScriptAction", ["command"] = script.Script ?? "", ["initScript"] = script.InitScript ?? "", ["handleModifiers"] = script.HandleModifiers, ["gestureRecognizedScript"] = script.GestureRecognizedScript ?? "", ["modifierTriggeredScript"] = script.ModifierTriggeredScript ?? "", ["gestureEndedScript"] = script.GestureEndedScript ?? "" };
+            var search = command as WebSearchCommand;
+            if (search != null) return new JObject { ["type"] = "SearchAction", ["url"] = search.SearchEngineUrl ?? "", ["name"] = search.SearchEngingName ?? "", ["browser"] = search.UseBrowser ?? "" };
+            if (command is TaskSwitcherCommand) return new JObject { ["type"] = "TaskSwitcherAction" };
+            var volume = command as ChangeAudioVolumeCommand;
+            if (volume != null) return new JObject { ["type"] = "VolumeAction", ["delta"] = volume.Delta };
             int next = 0; string reason;
             var action = PortableConfigService.ExportAction(command, ref next, "", out reason);
             if (action != null) return JObject.FromObject(action);
@@ -94,8 +131,9 @@ namespace WGestures.App.Gui.Windows
                 return new JObject { ["type"] = "WindowAction", ["operation"] = Operations[(int)window.ChangeWindowStateTo] };
             var file = command as OpenFileCommand;
             if (file != null) return new JObject { ["type"] = "LaunchAction", ["target"] = file.FilePath };
-            // Complex CMD/Lua/modifier actions retain their original editor and all fields.
-            return new JObject { ["type"] = "NativeAction", ["summary"] = command == null ? "未配置" : command.Description() };
+            var hotkey = command as HotKeyCommand;
+            if (hotkey != null) return new JObject { ["type"] = "KeySequenceAction", ["keys"] = new JArray(hotkey.Keys.Select(k => (int)k)), ["modifiers"] = new JArray(hotkey.Modifiers.Select(k => (int)k)) };
+            return new JObject { ["type"] = "NativeAction", ["summary"] = command.Description() };
         }
 
         private static JObject ProfileSnapshot(AbstractApp app)
@@ -117,7 +155,9 @@ namespace WGestures.App.Gui.Windows
                         ["button"] = g.Gesture.GestureButton.ToString().ToLowerInvariant(),
                         ["directions"] = new JArray(g.Gesture.Dirs.Select(d => Directions[(int)d])),
                         ["action"] = action,
-                        ["editable"] = (string)action["type"] != "NativeAction" && g.Gesture.Modifier == GestureModifier.None && g.Gesture.GestureButton != GestureTriggerButton.Middle
+                        ["editable"] = true,
+                        ["modifier"] = (int)g.Gesture.Modifier,
+                        ["executeOnModifier"] = g.ExecuteOnModifier
                     };
                 }))
             };
@@ -130,11 +170,12 @@ namespace WGestures.App.Gui.Windows
             var snapshot = new JObject
             {
                 ["platform"] = "Windows", ["version"] = typeof(SharedSettingsService).Assembly.GetName().Version.ToString(3), ["settings"] = Settings(), ["profiles"] = profiles,
+                ["screenActions"] = new JArray(controller.IntentStore.HotCornerCommands.Select(ActionSnapshot)),
                 ["capabilities"] = new JObject
                 {
-                    ["actions"] = new JArray("ShortcutAction", "CopyAction", "PasteAction", "WindowAction", "LaunchAction", "PauseAction", "NoopAction"),
+                    ["actions"] = new JArray("ShortcutAction", "CopyAction", "PasteAction", "WindowAction", "LaunchAction", "CmdAction", "TextAction", "ScriptAction", "SearchAction", "TaskSwitcherAction", "VolumeAction", "KeySequenceAction", "PauseAction", "NoopAction"),
                     ["operations"] = new JArray(Operations.Concat(new[] { "toggle-fullscreen" })),
-                    ["matchers"] = new JArray("executable"), ["reorder"] = true, ["legacy"] = true, ["fullBackup"] = true,
+                    ["matchers"] = new JArray("executable"), ["reorder"] = true, ["legacy"] = false, ["fullBackup"] = true, ["gestureModifiers"] = true, ["screenActions"] = true,
                     ["panelSkins"] = PanelSkins.Choices()
                 }
             };
@@ -192,6 +233,12 @@ namespace WGestures.App.Gui.Windows
                     if (value == null || value.Type != JTokenType.String || !PanelSkins.IsValid((string)value))
                         throw new ArgumentException("未知面板皮肤。");
                     c.Config.Set(ConfigKeys.PanelSkin, (string)value); break;
+                case "panel-default-expanded":
+                    c.Config.Set(ConfigKeys.PanelDefaultExpanded, Boolean(value)); break;
+                case "panel-scale":
+                    if (value == null || value.Type != JTokenType.Integer)
+                        throw new ArgumentException("面板大小必须是 50 到 200 之间的整数百分比。");
+                    c.Config.Set(ConfigKeys.PanelScale, (int)Number(value, 50, 200)); break;
                 case "direction-mode": var mode = Number(value, 4, 8); if (mode != 4 && mode != 8) throw new ArgumentException("仅支持四方向或八方向。"); c.GestureParserEnable8DirGesture = mode == 8; break;
                 case "start-threshold": c.PathTrackerInitialValidMove = (int)Number(value, 2, 100); break;
                 case "path-color": c.GestureViewMainPathColor = ColorValue(value); break;
@@ -206,10 +253,34 @@ namespace WGestures.App.Gui.Windows
                 case "initial-timeout": c.PathTrackerInitalStayTimeoutMillis = (int)Number(value, 50, 5000); break;
                 case "stay-timeout-enabled": c.PathTrackerStayTimeout = Boolean(value); break;
                 case "stay-timeout": c.PathTrackerStayTimeoutMillis = (int)Number(value, 50, 5000); break;
+                case "win-key-gesturing": c.PathTrackerEnableWinKeyGesturing = Boolean(value); break;
+                case "x-path-color": c.GestureVieXBtnMainColor = ColorValue(value); break;
+                case "hot-corners-enabled": c.GestureParserEnableHotCorners = Boolean(value); break;
+                case "edge-gestures-enabled": c.GestureParserEnableRubEdges = Boolean(value); break;
+                case "pause-shortcut":
+                    var accelerator = TextValue(value, 200);
+                    if (String.IsNullOrWhiteSpace(accelerator)) c.PauseResumeHotkey = null;
+                    else
+                    {
+                        string reason;
+                        var shortcut = PortableConfigService.ImportAction(new PortableConfigService.PortableAction { Type = "ShortcutAction", Accelerator = accelerator, Enabled = true }, out reason) as HotKeyCommand;
+                        if (shortcut == null || shortcut.Keys.Count != 1) throw new ArgumentException("请输入带一个普通按键的快捷键。");
+                        GlobalHotKeyManager.ModifierKeys modifiers = 0;
+                        foreach (var modifierKey in shortcut.Modifiers)
+                        {
+                            if (modifierKey == VirtualKeyCode.CONTROL || modifierKey == VirtualKeyCode.LCONTROL || modifierKey == VirtualKeyCode.RCONTROL) modifiers |= GlobalHotKeyManager.ModifierKeys.Control;
+                            else if (modifierKey == VirtualKeyCode.SHIFT || modifierKey == VirtualKeyCode.LSHIFT || modifierKey == VirtualKeyCode.RSHIFT) modifiers |= GlobalHotKeyManager.ModifierKeys.Shift;
+                            else if (modifierKey == VirtualKeyCode.MENU || modifierKey == VirtualKeyCode.LMENU || modifierKey == VirtualKeyCode.RMENU) modifiers |= GlobalHotKeyManager.ModifierKeys.Alt;
+                            else if (modifierKey == VirtualKeyCode.LWIN || modifierKey == VirtualKeyCode.RWIN) modifiers |= GlobalHotKeyManager.ModifierKeys.Win;
+                            else throw new ArgumentException("快捷键修饰键无效。");
+                        }
+                        c.PauseResumeHotkey = new GlobalHotKeyManager.HotKey(modifiers, (System.Windows.Forms.Keys)shortcut.Keys[0]);
+                    }
+                    break;
                 default: throw new ArgumentException("未知设置项。");
             }
             c.Config.Save();
-            if (key == "panel-skin") c.NotifyPanelAppearanceChanged();
+            if (key == "panel-skin" || key == "panel-scale") c.NotifyPanelAppearanceChanged();
         }
 
         public JObject Mutate(string method, JObject p)
@@ -223,6 +294,18 @@ namespace WGestures.App.Gui.Windows
                 else if (method == "gestureDelete") profile.Remove(Intent(profile, (string)p["id"]));
                 else if (method == "gestureMove") MoveGesture(profile, (string)p["id"], (int)Number(p["delta"], -1, 1));
                 else throw new ArgumentException("未知操作。");
+            }
+            else if (method == "screenActionSave")
+            {
+                var index = (int)Number(p["index"], 0, controller.IntentStore.HotCornerCommands.Length - 1);
+                controller.IntentStore.HotCornerCommands[index] = ReadAction(p["action"] as JObject, controller.IntentStore.HotCornerCommands[index]);
+            }
+            else if (method == "fullImportApply")
+            {
+                if (pendingFullImport == null || (string)p["token"] != fullImportToken) throw new ArgumentException("导入预览已失效，请重新选择文件。");
+                controller.Import(pendingFullImport, true, true, true);
+                controller.Config.Save(); controller.NotifyPanelAppearanceChanged();
+                pendingFullImport = null; fullImportToken = null;
             }
             else if (method == "profileSave") SaveProfile(p);
             else if (method == "profileToggle") Profile((string)p["id"]).IsGesturingEnabled = Boolean(p["enabled"]);
@@ -249,39 +332,69 @@ namespace WGestures.App.Gui.Windows
         {
             var name = ((string)p["name"] ?? "").Trim();
             if (name.Length == 0 || name.Length > 120) throw new ArgumentException("请填写 1–120 字的手势名称。");
-            GestureTriggerButton button;
-            if (!Buttons.TryGetValue((string)p["button"] ?? "", out button)) throw new ArgumentException("触发按钮无效。");
-            var directions = p["directions"] as JArray;
-            if (directions == null || directions.Count < 1 || directions.Count > 32 || directions.Any(d => !Directions.Contains((string)d))) throw new ArgumentException("手势方向无效。");
             var old = p["id"] == null || p["id"].Type == JTokenType.Null ? null : Intent(profile, (string)p["id"]);
-            var gesture = new Gesture(button) { Dirs = directions.Select(d => (Gesture.GestureDir)Array.IndexOf(Directions, (string)d)).ToList() };
+            GestureTriggerButton button;
+            if (!Buttons.TryGetValue((string)p["button"] ?? "", out button))
+            {
+                if ((string)p["button"] == "middle" && old != null && old.Gesture.GestureButton == GestureTriggerButton.Middle) button = GestureTriggerButton.Middle;
+                else throw new ArgumentException("触发按钮无效。");
+            }
+            var modifier = p["modifier"] == null ? (old == null ? GestureModifier.None : old.Gesture.Modifier) : (GestureModifier)(int)Number(p["modifier"], 0, 127);
+            var directions = p["directions"] as JArray;
+            if (directions == null || (directions.Count == 0 && modifier == GestureModifier.None) || directions.Count > 32 || directions.Any(d => !Directions.Contains((string)d))) throw new ArgumentException("手势方向无效。");
+            var gesture = new Gesture(button) { Modifier = modifier, Dirs = directions.Select(d => (Gesture.GestureDir)Array.IndexOf(Directions, (string)d)).ToList() };
             var duplicate = profile.Find(gesture);
             if (duplicate != null && duplicate != old) throw new ArgumentException("与手势“" + duplicate.Name + "”冲突。");
-            var raw = p["action"] as JObject;
-            if (raw == null) throw new ArgumentException("动作类型无效。");
-            AbstractCommand command = null;
-            var type = (string)raw["type"];
-            if (type == "LaunchAction")
-            {
-                var target = ((string)raw["target"] ?? "").Trim();
-                if (target.Length == 0) throw new ArgumentException("目标不能为空。");
-                Uri uri;
-                if (Uri.TryCreate(target, UriKind.Absolute, out uri) && (uri.Scheme == "http" || uri.Scheme == "https")) command = new GotoUrlCommand { Url = target };
-                else if (Path.IsPathRooted(target)) command = new OpenFileCommand { FilePath = target };
-                else throw new ArgumentException("请输入 Windows 绝对路径或 HTTP/HTTPS 网址。");
-            }
-            else if (type == "WindowAction" && Operations.Contains((string)raw["operation"]))
-                command = new WindowControlCommand { ChangeWindowStateTo = (WindowControlCommand.WindowOperation)Array.IndexOf(Operations, (string)raw["operation"]) };
-            else
-            {
-                // DTO contains only known scalar fields; no native type metadata.
-                var action = raw.ToObject<PortableConfigService.PortableAction>(); action.Enabled = true;
-                string reason; command = PortableConfigService.ImportAction(action, out reason);
-                if (command == null) throw new ArgumentException(reason);
-            }
-            var replacement = new OrderableIntent { Name = name, Gesture = gesture, Command = command, Order = (old as OrderableIntent)?.Order ?? profile.GestureIntents.Count };
+            var command = ReadAction(p["action"] as JObject, old == null ? null : old.Command);
+            var executeOnModifier = p["executeOnModifier"] == null ? old != null && old.ExecuteOnModifier : Boolean(p["executeOnModifier"]);
+            var replacement = new OrderableIntent { Name = name, Gesture = gesture, Command = command, ExecuteOnModifier = executeOnModifier, Order = (old as OrderableIntent)?.Order ?? profile.GestureIntents.Count };
             if (old != null) profile.Remove(old);
             profile.Add(replacement);
+        }
+
+        private static string TextValue(JToken value, int limit = 1000000)
+        {
+            if (value == null || value.Type == JTokenType.Null) return "";
+            if (value.Type != JTokenType.String || ((string)value).Length > limit) throw new ArgumentException("文本内容无效或过长。");
+            return (string)value;
+        }
+        private static bool OptionalBoolean(JObject value, string key, bool fallback)
+        { return value[key] == null ? fallback : Boolean(value[key]); }
+        private static List<VirtualKeyCode> KeyCodes(JToken value)
+        {
+            var array = value as JArray;
+            if (array == null || array.Count > 32) throw new ArgumentException("按键序列无效。");
+            return array.Select(v => (VirtualKeyCode)(int)Number(v, 1, 255)).ToList();
+        }
+        private static AbstractCommand ReadAction(JObject raw, AbstractCommand original)
+        {
+            if (raw == null) throw new ArgumentException("动作类型无效。");
+            var type = (string)raw["type"];
+            // Explicit scalar DTOs; never instantiate a type supplied by the web page.
+            if (type == "CmdAction") return new CmdCommand { Code = TextValue(raw["command"]), ShowWindow = OptionalBoolean(raw, "showWindow", true), AutoSetWorkingDir = OptionalBoolean(raw, "autoSetWorkingDir", true) };
+            if (type == "TextAction") return new SendTextCommand { Text = TextValue(raw["command"]) };
+            if (type == "ScriptAction") return new ScriptCommand { Script = TextValue(raw["command"]), InitScript = TextValue(raw["initScript"]), HandleModifiers = OptionalBoolean(raw, "handleModifiers", false), GestureRecognizedScript = TextValue(raw["gestureRecognizedScript"]), ModifierTriggeredScript = TextValue(raw["modifierTriggeredScript"]), GestureEndedScript = TextValue(raw["gestureEndedScript"]) };
+            if (type == "SearchAction") return new WebSearchCommand { SearchEngineUrl = TextValue(raw["url"], 8192), SearchEngingName = TextValue(raw["name"], 120), UseBrowser = TextValue(raw["browser"], 32768) };
+            if (type == "TaskSwitcherAction") return new TaskSwitcherCommand();
+            if (type == "VolumeAction") return new ChangeAudioVolumeCommand { Delta = (int)Number(raw["delta"], 1, 100) };
+            if (type == "KeySequenceAction") return new HotKeyCommand { Keys = KeyCodes(raw["keys"]), Modifiers = KeyCodes(raw["modifiers"]) };
+            if (type == "NativeAction" && original != null && (string)ActionSnapshot(original)["type"] == "NativeAction") return original;
+            if (type == "LaunchAction")
+            {
+                var target = TextValue(raw["target"], 32768).Trim();
+                if (target.Length == 0) throw new ArgumentException("目标不能为空。");
+                Uri uri;
+                if (Uri.TryCreate(target, UriKind.Absolute, out uri) && (uri.Scheme == "http" || uri.Scheme == "https")) return new GotoUrlCommand { Url = target };
+                if (Path.IsPathRooted(target)) return new OpenFileCommand { FilePath = target };
+                throw new ArgumentException("请输入 Windows 绝对路径或 HTTP/HTTPS 网址。");
+            }
+            if (type == "WindowAction" && Operations.Contains((string)raw["operation"]))
+                return new WindowControlCommand { ChangeWindowStateTo = (WindowControlCommand.WindowOperation)Array.IndexOf(Operations, (string)raw["operation"]) };
+            if (!new[] { "ShortcutAction", "CopyAction", "PasteAction", "WindowAction", "PauseAction", "NoopAction" }.Contains(type)) throw new ArgumentException("动作类型无效。");
+            var action = new PortableConfigService.PortableAction { Type = type, Enabled = true, Accelerator = TextValue(raw["accelerator"], 200), Operation = TextValue(raw["operation"], 100) };
+            string reason; var command = PortableConfigService.ImportAction(action, out reason);
+            if (command == null) throw new ArgumentException(reason);
+            return command;
         }
 
         private void SaveProfile(JObject p)
@@ -324,6 +437,18 @@ namespace WGestures.App.Gui.Windows
         }
 
         public string Export(string path, string profileId) { return controller.ExportPortableTo(path, Profile(profileId)).ToUserMessage("导出"); }
+        public string ExportFull(string path)
+        {
+            controller.Config.Save(); controller.IntentStore.Save(); controller.ExportTo(path);
+            return "已导出完整 Windows 配置。";
+        }
+        public JObject PrepareFullImport(string path)
+        {
+            if (!String.Equals(Path.GetExtension(path), ".wgb", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("请选择 .wgb 完整备份。");
+            if (new FileInfo(path).Length > 50 * 1024 * 1024) throw new ArgumentException("备份文件不能超过 50 MB。");
+            pendingFullImport = MigrateService.Import(path); fullImportToken = Guid.NewGuid().ToString("N");
+            return new JObject { ["token"] = fullImportToken, ["message"] = "将恢复备份中的常规设置并合并全部 Windows 手势；相同触发手势由备份替换。" };
+        }
         public JObject PrepareImport(string path)
         {
             if (new FileInfo(path).Length > 10 * 1024 * 1024) throw new ArgumentException("配置文件不能超过 10 MB。");

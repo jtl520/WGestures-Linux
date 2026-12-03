@@ -51,6 +51,30 @@ namespace WGestures.App
         [STAThread]
         static void Main(string[] args)
         {
+            var capabilities = RuntimeCapabilities.Probe();
+            var missing = RuntimeCapabilities.MissingRequired(capabilities);
+            if (Array.Exists(args ?? new string[0], arg => arg == "--diagnose"))
+            {
+                // API presence is not proof of hook delivery or permission to inject
+                // into elevated/secure desktops; native runtime tests cover those.
+                var report = Newtonsoft.Json.JsonConvert.SerializeObject(new {
+                    backend = "win32", apiReady = missing.Length == 0,
+                    capabilities, missing, interactiveSession = Environment.UserInteractive,
+                    inputDelivery = "not-probed"
+                }, Newtonsoft.Json.Formatting.Indented);
+                Console.WriteLine(report);
+                var reportArg = Array.Find(args, arg => arg != null && arg.StartsWith("--output="));
+                if (reportArg != null) File.WriteAllText(reportArg.Substring(9), report);
+                Environment.ExitCode = missing.Length == 0 ? 0 : 3;
+                return;
+            }
+            if (missing.Length != 0)
+            {
+                MessageBox.Show("当前环境缺少系统接口：" + string.Join(", ", missing),
+                    "CrossGestures", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Environment.ExitCode = 3;
+                return;
+            }
             ConfigureUserDataOverride(args);
             ConfigureRuntimeTrace(args);
             Debug.Listeners.Add(new DetailedConsoleListener());
@@ -287,49 +311,91 @@ namespace WGestures.App
         static void LoadFailSafeConfigFile()
         {
             Directory.CreateDirectory(AppSettings.UserDataDirectory);
+            var defaults = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "defaults");
+            config = LoadConfiguration(AppSettings.ConfigFilePath,
+                Path.Combine(defaults, "config.plist"), path => {
+                    var loaded = new PlistConfig(path);
+                    if (loaded.FileVersion != AppSettings.ConfigFileVersion)
+                        throw new NotSupportedException("设置文件版本不受支持，已保留原文件：" + path);
+                    return loaded;
+                });
+            intentStore = LoadConfiguration(AppSettings.GesturesFilePath,
+                AppSettings.DefaultGesturesFilePath, path => {
+                    var loaded = new JsonGestureIntentStore(path, AppSettings.GesturesFileVersion);
+                    if (loaded.FileVersion != AppSettings.GesturesFileVersion)
+                        throw new NotSupportedException("手势文件版本不受支持，已保留原文件：" + path);
+                    return loaded;
+                });
+        }
 
-            if (!File.Exists(AppSettings.ConfigFilePath))
+        // Recovery is transactional: validate a candidate before replacing the
+        // primary, keep the original at a unique path, and never consume .bak.
+        // I/O/permission failures and unsupported formats are not corruption.
+        static T LoadConfiguration<T>(string path, string defaults, Func<string, T> read)
+        {
+            var primaryExists = ConfigurationFileExists(path);
+            if (primaryExists)
             {
-                File.Copy(string.Format("{0}/defaults/config.plist", Path.GetDirectoryName(Application.ExecutablePath)), AppSettings.ConfigFilePath);
-            }
-            if (!File.Exists(AppSettings.GesturesFilePath))
-            {
-                File.Copy(string.Format("{0}/defaults/gestures.wg2", Path.GetDirectoryName(Application.ExecutablePath)), AppSettings.GesturesFilePath);
-            }
-
-            try
-            { //如果文件损坏，则替换。
-                config = new PlistConfig(AppSettings.ConfigFilePath);
-            }
-            catch (Exception)
-            {
-                Debug.WriteLine("Program.Main: config文件损坏！");
-                File.Delete(AppSettings.ConfigFilePath);
-                File.Copy(string.Format("{0}/defaults/config.plist", Path.GetDirectoryName(Application.ExecutablePath)), AppSettings.ConfigFilePath);
-
-                config = new PlistConfig(AppSettings.ConfigFilePath);
-            }
-
-            try
-            {
-                intentStore = new JsonGestureIntentStore(AppSettings.GesturesFilePath, AppSettings.GesturesFileVersion);
-
-                if (config.FileVersion != AppSettings.ConfigFileVersion ||
-                intentStore.FileVersion != AppSettings.GesturesFileVersion)
+                try { return read(path); }
+                catch (Exception error)
                 {
-                    throw new Exception("配置文件版本不正确");
+                    if (!CanRecoverConfiguration(error)) throw;
+                    Trace.WriteLine("Configuration read failed; looking for a valid backup: " + error);
                 }
             }
-            catch (Exception e)
+
+            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            var backup = path + ".bak";
+            try
             {
-                Debug.WriteLine("加载配置文件出错："+e);
-
-                File.Delete(AppSettings.GesturesFilePath);
-                File.Copy(AppSettings.DefaultGesturesFilePath, AppSettings.GesturesFilePath);
-
-                intentStore = new JsonGestureIntentStore(AppSettings.GesturesFilePath, AppSettings.GesturesFileVersion);
+                var useBackup = false;
+                if (ConfigurationFileExists(backup))
+                {
+                    File.Copy(backup, temporary);
+                    try { read(temporary); useBackup = true; }
+                    catch (Exception error)
+                    {
+                        if (!CanRecoverConfiguration(error)) throw;
+                        Trace.WriteLine("Backup is invalid; preserved at " + backup + ": " + error);
+                        File.Delete(temporary);
+                    }
+                }
+                if (!useBackup)
+                {
+                    File.Copy(defaults, temporary);
+                    read(temporary);
+                }
+                if (primaryExists)
+                {
+                    var preserved = path + ".recovery-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") +
+                        "-" + Guid.NewGuid().ToString("N");
+                    File.Replace(temporary, path, preserved);
+                    Trace.WriteLine("Original configuration retained at " + preserved);
+                }
+                else File.Move(temporary, path);
+                // Bind future saves to the primary, never the backup/temp path.
+                return read(path);
             }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
 
+        static bool ConfigurationFileExists(string path)
+        {
+            try
+            {
+                // Unlike File.Exists, this does not turn access errors into
+                // a false 'missing file' result and then overwrite user data.
+                using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read)) { }
+                return true;
+            }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+        }
+
+        static bool CanRecoverConfiguration(Exception error)
+        {
+            return !(error is IOException || error is UnauthorizedAccessException ||
+                error is System.Security.SecurityException || error is NotSupportedException);
         }
 
 
@@ -363,7 +429,9 @@ namespace WGestures.App
             gestureParser = new GestureParser(pathTracker, intentFinder);
 
             gestureView = new CanvasWindowGestureView(gestureParser);
-            quickPanel = new QuickPanelForm(() => config.Get(ConfigKeys.PanelSkin, "system"));
+            quickPanel = new QuickPanelForm(() => config.Get(ConfigKeys.PanelSkin, "system"),
+                () => QuickPanelForm.NormalizeScalePercent(config.Get<object>(ConfigKeys.PanelScale, 100)),
+                () => config.Get(ConfigKeys.PanelDefaultExpanded, false));
 
             componentsToDispose.Add(gestureParser);
             componentsToDispose.Add(gestureView);
@@ -435,24 +503,11 @@ namespace WGestures.App
                     if ((count & 1) != 0) quickPanel.ToggleAt(latest);
                 }, null);
             };
-            pathTracker.MiddlePanelCloseRequested += () => panelContext.Post(
-                state => quickPanel.ClosePanel(), null);
+            ConnectPanelDismissal(pathTracker, quickPanel, panelContext);
             // 面板可见时只有中键专属；右键/X 键仅在指针位于面板表面（且
             // 不处于编辑/右键菜单状态）时让给面板——编辑对话框悬浮在面板
             // 上方，输入框里的手势必须照常可用。委托运行在钩子线程，只读
             // 取 UI 线程发布的状态快照，不做加锁或句柄操作。
-            var panelSurfaceVisible = false;
-            var panelSurfaceBounds = Rectangle.Empty;
-            quickPanel.PanelVisibilityChanged += visible =>
-            {
-                pathTracker.PanelInteractionActive = visible;
-                if (visible) panelSurfaceBounds = quickPanel.Bounds;
-                panelSurfaceVisible = visible;
-            };
-            pathTracker.PanelSurfaceHitTest = point =>
-                quickPanel.MenuActive ||
-                (!quickPanel.Editing &&
-                 panelSurfaceVisible && panelSurfaceBounds.Contains(point));
             quickPanel.NotifyError = message =>
             {
                 if (trayIcon != null)
@@ -594,6 +649,17 @@ namespace WGestures.App
         static void menuItem_pause_Click(object sender, EventArgs eventArgs)
         {
             TogglePause();
+        }
+
+        internal static void ConnectPanelDismissal(Win32MousePathTracker2 tracker,
+            QuickPanelForm panel, SynchronizationContext context)
+        {
+            tracker.MiddlePanelCloseRequested += () => context.Post(
+                state => { if (!panel.IsDisposed && panel.CanDismiss) panel.ClosePanel(); }, null);
+            panel.PanelVisibilityChanged += visible => tracker.PanelInteractionActive = visible;
+            tracker.PanelSurfaceHitTest = panel.ContainsGestureSurface;
+            tracker.PanelDismissalAllowed = () => panel.CanDismiss;
+            tracker.PanelDismissalHitTest = panel.ContainsPopupPoint;
         }
 
         static void menuItem_exit_Click(object sender, EventArgs e)

@@ -111,7 +111,7 @@ import sys
 sys.path.insert(0, os.environ.get("WGESTURES_LIBDIR", "/usr/lib/wgestures"))
 from wgestures.config import create_default_config
 from wgestures.storage import ConfigStore
-from wgestures.panel import PanelStore, create_default_panel
+from wgestures.panel import PanelStore, create_default_panel, panel_slots
 
 output = os.path.abspath(sys.argv[1])
 desktop_id = "wgestures-acceptance.desktop"
@@ -222,13 +222,13 @@ config["globalProfile"]["gestures"] = [{
 ConfigStore().save(config, create_backup=False)
 
 panel = create_default_panel()
-panel["slots"][0] = {"id": "acceptance-application", "label": "App",
+panel_slots(panel)[0] = {"id": "acceptance-application", "label": "App",
                      "type": "application", "target": panel_desktop_id}
-panel["slots"][1] = {"id": "acceptance-file", "label": "File",
+panel_slots(panel)[1] = {"id": "acceptance-file", "label": "File",
                      "type": "file", "target": panel_file}
-panel["slots"][2] = {"id": "acceptance-folder", "label": "Folder",
+panel_slots(panel)[2] = {"id": "acceptance-folder", "label": "Folder",
                      "type": "folder", "target": panel_folder}
-panel["slots"][3] = {"id": "acceptance-url", "label": "Example",
+panel_slots(panel)[3] = {"id": "acceptance-url", "label": "Example",
                      "type": "url", "target": "https://example.com"}
 PanelStore().save(panel, create_backup=False)
 PY

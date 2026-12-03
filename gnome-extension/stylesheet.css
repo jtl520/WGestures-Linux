@@ -43,6 +43,8 @@
 
 .wgestures-quick-panel-label {
   width: 84px;
+  height: 3em;
+  font-size: 11px;
   text-align: center;
 }
 

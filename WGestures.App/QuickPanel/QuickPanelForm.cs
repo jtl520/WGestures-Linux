@@ -14,6 +14,7 @@ namespace WGestures.App.QuickPanel
     {
         internal bool Empty;
         internal float LayoutScale = 1;
+        internal float UserScale = 1;
         internal Color MutedColor, HoverColor, LineColor, AccentColor, HoverLineColor,
             TileColor, TileLineColor, EmptyColor, HoverTextColor;
         internal int CornerRadius = 14;
@@ -30,11 +31,12 @@ namespace WGestures.App.QuickPanel
             g.Clear(BackColor);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             var highlighted = _hover || (Focused && ShowFocusCues);
-            using (var path = QuickPanelForm.RoundedPath(new RectangleF(1, 1, Width - 2, Height - 2), CornerRadius * LayoutScale))
+            using (var path = QuickPanelForm.RoundedPath(new RectangleF(UserScale, UserScale,
+                Width - 2 * UserScale, Height - 2 * UserScale), CornerRadius * LayoutScale))
             {
                 using (var brush = new SolidBrush(highlighted ? HoverColor : Empty ? EmptyColor : TileColor))
                     g.FillPath(brush, path);
-                using (var pen = new Pen(highlighted ? HoverLineColor : Empty && BuiltIn ? LineColor : TileLineColor)
+                using (var pen = new Pen(highlighted ? HoverLineColor : Empty && BuiltIn ? LineColor : TileLineColor, UserScale)
                     { DashStyle = Empty && EmptyDashed && !highlighted ? DashStyle.Dash : DashStyle.Solid })
                     g.DrawPath(pen, path);
                 if (highlighted && Underline)
@@ -42,7 +44,7 @@ namespace WGestures.App.QuickPanel
                         g.DrawLine(pen, CornerRadius * LayoutScale, Height - 3 * LayoutScale,
                             Width - CornerRadius * LayoutScale, Height - 3 * LayoutScale);
                 if (Focused && ShowFocusCues)
-                    using (var pen = new Pen(AccentColor)) g.DrawPath(pen, path);
+                    using (var pen = new Pen(AccentColor, UserScale)) g.DrawPath(pen, path);
             }
             var size = 36 * LayoutScale;
             var rect = new RectangleF((Width - size) / 2, 10 * LayoutScale, size, size);
@@ -50,8 +52,8 @@ namespace WGestures.App.QuickPanel
             {
                 if (!BuiltIn)
                     using (var path = QuickPanelForm.RoundedPath(rect, 11 * LayoutScale))
-                    using (var pen = new Pen(LineColor) { DashStyle = DashStyle.Dash }) g.DrawPath(pen, path);
-                using (var pen = new Pen(highlighted ? HoverTextColor : MutedColor, Math.Max(1, LayoutScale)))
+                    using (var pen = new Pen(LineColor, UserScale) { DashStyle = DashStyle.Dash }) g.DrawPath(pen, path);
+                using (var pen = new Pen(highlighted ? HoverTextColor : MutedColor, Math.Max(UserScale, LayoutScale)))
                 {
                     var cx = rect.Left + size / 2; var cy = rect.Top + size / 2; var arm = 5 * LayoutScale;
                     g.DrawLine(pen, cx - arm, cy, cx + arm, cy); g.DrawLine(pen, cx, cy - arm, cx, cy + arm);
@@ -60,10 +62,13 @@ namespace WGestures.App.QuickPanel
             else if (Image != null) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(Image, rect); }
             using (var format = new StringFormat { Alignment = StringAlignment.Center,
                 LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter,
-                FormatFlags = StringFormatFlags.NoWrap })
+                FormatFlags = StringFormatFlags.LineLimit })
             using (var brush = new SolidBrush(highlighted ? HoverTextColor : Empty ? MutedColor : ForeColor))
-                g.DrawString(Text, Font, brush, new RectangleF(3, 52 * LayoutScale, Width - 6, 24 * LayoutScale), format);
+                g.DrawString(Text, Font, brush, LabelBounds, format);
         }
+
+        internal RectangleF LabelBounds { get { return new RectangleF(3 * LayoutScale,
+            50 * LayoutScale, Width - 6 * LayoutScale, 30 * LayoutScale); } }
     }
 
     internal sealed class QuickPanelForm : Form
@@ -90,18 +95,28 @@ namespace WGestures.App.QuickPanel
         private bool _priming;
         private int _shownTicks = Environment.TickCount - 100_000;
         private float _scale = 1F;
+        private float _baseScale = 1F;
+        private int _appliedScalePercent = 100;
         private uint _appliedDpi;
         private Size _appliedWorkingAreaSize;
         private bool _expanded;
         private int _visibleRows = 1;
         private readonly Label _heading = new Label { Text = "快捷启动", TextAlign = ContentAlignment.MiddleLeft };
         private readonly Button _expand = new Button { Text = "展开", FlatStyle = FlatStyle.Flat, TabStop = true };
+        private readonly Button _previousPage = new Button { Text = "‹", FlatStyle = FlatStyle.Flat };
+        private readonly Button _nextPage = new Button { Text = "›", FlatStyle = FlatStyle.Flat };
+        private readonly Button _addPage = new Button { Text = "+", FlatStyle = FlatStyle.Flat };
+        private readonly Button _deletePage = new Button { Text = "−", FlatStyle = FlatStyle.Flat };
+        private readonly Label _pageNumber = new Label { TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true };
         private readonly Label _count = new Label { TextAlign = ContentAlignment.MiddleLeft };
         private readonly Label _escape = new Label { Text = "Esc 关闭", TextAlign = ContentAlignment.MiddleRight };
         private Color _muted;
         private Color _line;
         private Font _panelFont;
+        private Font _tileFont;
         private readonly Func<string> _getSkin;
+        private readonly Func<int> _getScalePercent;
+        private readonly Func<bool> _getDefaultExpanded;
         private int _cornerRadius = 24;
         private Color _headerColor;
 
@@ -113,18 +128,59 @@ namespace WGestures.App.QuickPanel
         internal ContextMenuStrip ActiveItemMenu { get; private set; }
         private readonly Timer _focusWatch = new Timer();
 
+        // Publish one immutable snapshot: low-level hooks must never read a
+        // Control's bounds/visibility from their input thread.
+        private sealed class InputState
+        {
+            internal readonly Rectangle Bounds, MenuBounds;
+            internal readonly bool Visible, Editing, MenuActive, CanDismiss;
+            internal InputState(Rectangle bounds, Rectangle menuBounds, bool visible,
+                bool editing, bool menuActive, bool canDismiss)
+            { Bounds = bounds; MenuBounds = menuBounds; Visible = visible;
+              Editing = editing; MenuActive = menuActive; CanDismiss = canDismiss; }
+        }
+        private volatile InputState _inputState = new InputState(
+            Rectangle.Empty, Rectangle.Empty, false, false, false, false);
+
+        internal bool CanDismiss { get { return _inputState.CanDismiss; } }
+        internal bool ContainsPopupPoint(Point point)
+        {
+            var state = _inputState;
+            return state.Visible && (state.Bounds.Contains(point) || state.MenuBounds.Contains(point));
+        }
+        internal bool ContainsGestureSurface(Point point)
+        {
+            var state = _inputState;
+            return state.MenuActive || (state.Visible && !state.Editing && state.Bounds.Contains(point));
+        }
+        private void PublishInputState()
+        {
+            var menuActive = ActiveItemMenu != null && !ActiveItemMenu.IsDisposed;
+            var menuBounds = menuActive && ActiveItemMenu.Visible ? ActiveItemMenu.Bounds : Rectangle.Empty;
+            _inputState = new InputState(Bounds, menuBounds, _panelVisible,
+                _editing || _menuActionPending, menuActive,
+                _panelVisible && !_menuActionPending && (!_editing || menuActive));
+        }
+
         /// <summary>面板右键菜单是否处于打开状态（可从钩子线程读取）。</summary>
-        internal bool MenuActive { get { return ActiveItemMenu != null; } }
+        internal bool MenuActive { get { return _inputState.MenuActive; } }
 
         /// <summary>
         /// 编辑对话框/右键菜单打开期间为真（可从钩子线程读取）。此状态下
         /// 面板表面的右键/X 键不再让给格子，手势在对话框输入框中照常可用。
         /// </summary>
-        internal bool Editing { get { return _editing || _menuActionPending; } }
+        internal bool Editing { get { return _inputState.Editing; } }
 
-        public QuickPanelForm(Func<string> getSkin = null)
+        public QuickPanelForm(Func<string> getSkin = null) : this(getSkin, null) { }
+
+        public QuickPanelForm(Func<string> getSkin, Func<int> getScalePercent)
+            : this(getSkin, getScalePercent, null) { }
+
+        public QuickPanelForm(Func<string> getSkin, Func<int> getScalePercent, Func<bool> getDefaultExpanded)
         {
             _getSkin = getSkin ?? (() => "system");
+            _getScalePercent = getScalePercent ?? (() => 100);
+            _getDefaultExpanded = getDefaultExpanded ?? (() => false);
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -135,6 +191,8 @@ namespace WGestures.App.QuickPanel
             ClientSize = new Size(LogicalWidth, LogicalHeight);
             Padding = Padding.Empty;
             Text = "CrossGestures 快捷启动";
+            LocationChanged += delegate { PublishInputState(); };
+            SizeChanged += delegate { PublishInputState(); };
 
             _grid.Margin = Padding.Empty;
             _grid.ColumnCount = 4;
@@ -150,7 +208,22 @@ namespace WGestures.App.QuickPanel
                 _grid.Controls.Add(_tiles[index], index % 4, index / 4);
             }
             Controls.Add(_grid);
-            Controls.AddRange(new Control[] { _heading, _expand, _count, _escape });
+            Controls.AddRange(new Control[] { _heading, _expand, _count, _escape,
+                _previousPage, _pageNumber, _nextPage, _addPage, _deletePage });
+            foreach (Control control in Controls)
+                control.MouseWheel += delegate(object sender, MouseEventArgs e) { OnMouseWheel(e); };
+            var pageButtons = new[] { _previousPage, _nextPage, _addPage, _deletePage };
+            var pageLabels = new[] { "上一页", "下一页", "新增页面", "删除当前页" };
+            for (var i = 0; i < pageButtons.Length; i++)
+            {
+                pageButtons[i].FlatAppearance.BorderSize = 0;
+                pageButtons[i].AccessibleName = pageLabels[i];
+                _tooltip.SetToolTip(pageButtons[i], pageLabels[i]);
+            }
+            _previousPage.Click += delegate { ChangePage(-1); };
+            _nextPage.Click += delegate { ChangePage(1); };
+            _addPage.Click += delegate { AddPage(); };
+            _deletePage.Click += delegate { DeletePage(); };
             _expand.FlatAppearance.BorderSize = 0;
             _expand.AccessibleName = "显示全部 16 个位置";
             _expand.Click += delegate
@@ -174,14 +247,12 @@ namespace WGestures.App.QuickPanel
             {
                 if (!_editing) BeginInvoke(new Action(CloseIfInactive));
             };
-            KeyDown += delegate(object sender, KeyEventArgs args)
-            {
-                if (args.KeyCode == Keys.Escape)
-                {
-                    args.Handled = true;
-                    ClosePanel();
-                }
-            };
+        }
+
+        protected override bool ProcessCmdKey(ref Message message, Keys keyData)
+        {
+            if (keyData == Keys.Escape && CanDismiss) { ClosePanel(); return true; }
+            return base.ProcessCmdKey(ref message, keyData);
         }
 
         protected override bool ShowWithoutActivation { get { return _priming; } }
@@ -195,12 +266,14 @@ namespace WGestures.App.QuickPanel
         {
             base.OnPaint(e);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var path = RoundedPath(new RectangleF(.5F, .5F, Width - 1, Height - 1), ScaleLogical(_cornerRadius)))
-            using (var pen = new Pen(_line)) e.Graphics.DrawPath(pen, path);
+            var userFactor = _scale / _baseScale;
+            using (var path = RoundedPath(new RectangleF(.5F * userFactor, .5F * userFactor,
+                Width - userFactor, Height - userFactor), ScaleLogical(_cornerRadius)))
+            using (var pen = new Pen(_line, userFactor)) e.Graphics.DrawPath(pen, path);
             using (var path = RoundedPath(new RectangleF(ScaleLogical(14), ScaleLogical(10),
                 Width - ScaleLogical(28), ScaleLogical(30)), ScaleLogical(9)))
             using (var brush = new SolidBrush(_headerColor)) e.Graphics.FillPath(brush, path);
-            using (var pen = new Pen(_line))
+            using (var pen = new Pen(_line, userFactor))
                 e.Graphics.DrawLine(pen, ScaleLogical(16), _count.Top - ScaleLogical(5),
                     Width - ScaleLogical(16), _count.Top - ScaleLogical(5));
         }
@@ -239,7 +312,13 @@ namespace WGestures.App.QuickPanel
             if (SystemInformation.HighContrast)
             { BackColor = SystemColors.Window; ForeColor = _muted = SystemColors.WindowText;
               _line = SystemColors.WindowText; hover = SystemColors.Highlight; _headerColor = BackColor; }
-            _count.ForeColor = _escape.ForeColor = _muted;
+            _count.ForeColor = _escape.ForeColor = _pageNumber.ForeColor = _muted;
+            foreach (var button in new[] { _previousPage, _nextPage, _addPage, _deletePage })
+            {
+                button.BackColor = BackColor; button.ForeColor = ForeColor;
+                button.FlatAppearance.MouseOverBackColor = hover;
+                button.FlatAppearance.MouseDownBackColor = hover;
+            }
             _heading.ForeColor = _expand.ForeColor = SystemInformation.HighContrast ? ForeColor : skin.Color("headerText");
             _heading.BackColor = _expand.BackColor = _headerColor;
             _expand.FlatAppearance.MouseOverBackColor = hover;
@@ -266,24 +345,33 @@ namespace WGestures.App.QuickPanel
         {
             if (IsDisposed) return;
             if (InvokeRequired) { BeginInvoke(new Action(RefreshAppearance)); return; }
+            ApplyDpiForPoint(_panelVisible
+                ? new Point(Left + Width / 2, Top + Height / 2) : Cursor.Position);
             ApplyAppearance();
-            LayoutPanel();
+            if (_tilesDirty) UpdateTiles();
+            else LayoutPanel();
         }
 
         private void LayoutPanel()
         {
             var center = new Point(Left + Width / 2, Top + Height / 2);
+            var userFactor = _scale / _baseScale;
             ClientSize = new Size(ScaleLogical(LogicalWidth), ScaleLogical(94 + 88 * _visibleRows));
             _heading.Bounds = new Rectangle(ScaleLogical(20), ScaleLogical(12), ScaleLogical(230), ScaleLogical(28));
-            var expandWidth = Math.Max(52, ScaleLogical(56));
+            var expandWidth = Math.Max((int)Math.Round(52 * userFactor), ScaleLogical(56));
             _expand.Bounds = new Rectangle(Width - ScaleLogical(14) - expandWidth,
-                ScaleLogical(10), expandWidth, Math.Max(26, ScaleLogical(30)));
+                ScaleLogical(10), expandWidth, Math.Max((int)Math.Round(26 * userFactor), ScaleLogical(30)));
             _grid.Bounds = new Rectangle(ScaleLogical(14), ScaleLogical(44), Width - ScaleLogical(28), ScaleLogical(88 * _visibleRows));
-            _count.Bounds = new Rectangle(ScaleLogical(20), Height - ScaleLogical(35), ScaleLogical(210), ScaleLogical(23));
+            _count.Bounds = new Rectangle(ScaleLogical(20), Height - ScaleLogical(35), ScaleLogical(84), ScaleLogical(23));
+            _previousPage.Bounds = new Rectangle(ScaleLogical(104), _count.Top, ScaleLogical(26), _count.Height);
+            _pageNumber.Bounds = new Rectangle(ScaleLogical(130), _count.Top, ScaleLogical(60), _count.Height);
+            _nextPage.Bounds = new Rectangle(ScaleLogical(190), _count.Top, ScaleLogical(26), _count.Height);
+            _addPage.Bounds = new Rectangle(ScaleLogical(218), _count.Top, ScaleLogical(26), _count.Height);
+            _deletePage.Bounds = new Rectangle(ScaleLogical(246), _count.Top, ScaleLogical(26), _count.Height);
             _escape.Bounds = new Rectangle(Width - ScaleLogical(100), _count.Top, ScaleLogical(80), _count.Height);
             for (var row = 0; row < 4; row++)
                 _grid.RowStyles[row].Height = row < _visibleRows ? ScaleLogical(88) : 0;
-            var fontSize = Math.Max(11, ScaleLogical(12));
+            var fontSize = Math.Max(11, (int)Math.Round(12 * _baseScale)) * userFactor;
             // Control.Font ignores equal-value assignments. Disposing the old
             // equal font would therefore leave the controls holding a dead GDI font.
             if (_panelFont == null || Math.Abs(_panelFont.Size - fontSize) > .01F)
@@ -294,7 +382,15 @@ namespace WGestures.App.QuickPanel
                 if (previousFont != null) previousFont.Dispose();
             }
             foreach (CompactTile tile in _tiles)
-            { tile.Margin = new Padding(ScaleLogical(2)); tile.LayoutScale = _scale; }
+            { tile.Margin = new Padding(ScaleLogical(2)); tile.LayoutScale = _scale; tile.UserScale = userFactor; }
+            var tileFontSize = Math.Max(9F, 10.5F * _baseScale) * userFactor;
+            if (_tileFont == null || Math.Abs(_tileFont.Size - tileFontSize) > .01F)
+            {
+                var previousFont = _tileFont;
+                _tileFont = new Font("Segoe UI", tileFontSize, FontStyle.Regular, GraphicsUnit.Pixel);
+                foreach (var tile in _tiles) tile.Font = _tileFont;
+                if (previousFont != null) previousFont.Dispose();
+            }
             using (var path = RoundedPath(new RectangleF(0, 0, Width, Height), ScaleLogical(_cornerRadius)))
             { var old = Region; Region = new Region(path); if (old != null) old.Dispose(); }
             if (_panelVisible)
@@ -313,6 +409,7 @@ namespace WGestures.App.QuickPanel
                 _tooltip.Dispose();
                 _focusWatch.Dispose();
                 if (_panelFont != null) _panelFont.Dispose();
+                if (_tileFont != null) _tileFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -332,7 +429,8 @@ namespace WGestures.App.QuickPanel
         public void Prime(Point point)
         {
             if (_nativeWindowShownOnce || IsDisposed) return;
-            ReloadConfigIfChanged();
+            try { ReloadConfigIfChanged(); }
+            catch (Exception error) { ReportError(error.Message); return; }
             ApplyDpiForPoint(point);
             if (_tilesDirty) UpdateTiles();
             var desktop = SystemInformation.VirtualScreen;
@@ -349,6 +447,7 @@ namespace WGestures.App.QuickPanel
             {
                 _priming = false;
                 _panelVisible = false;
+                PublishInputState();
             }
             Trace.WriteLine("CrossGestures quick panel primed: size=" + Size +
                             ", dpi=" + _appliedDpi);
@@ -356,9 +455,15 @@ namespace WGestures.App.QuickPanel
 
         public void ShowAt(Point point)
         {
-            if (!_panelVisible && _expanded) { _expanded = false; _tilesDirty = true; }
+            if (!_panelVisible)
+            {
+                var expanded = _getDefaultExpanded();
+                if (_expanded != expanded) { _expanded = expanded; _tilesDirty = true; }
+            }
             var timer = Stopwatch.StartNew();
-            var warnings = ReloadConfigIfChanged();
+            List<string> warnings;
+            try { warnings = ReloadConfigIfChanged(); }
+            catch (Exception error) { ReportError(error.Message); return; }
             var configMs = timer.ElapsedMilliseconds;
             ApplyDpiForPoint(point);
             ApplyAppearance();
@@ -372,6 +477,7 @@ namespace WGestures.App.QuickPanel
             var top = Math.Max(area.Top, Math.Min(point.Y - Height / 2, area.Bottom - Height));
             Location = new Point(left, top);
             _panelVisible = true;
+            PublishInputState();
             if (!_nativeWindowShownOnce)
             {
                 Show();
@@ -394,6 +500,8 @@ namespace WGestures.App.QuickPanel
             _focusWatch.Stop();
             if (!_panelVisible) return;
             _panelVisible = false;
+            PublishInputState();
+            if (ActiveItemMenu != null && !ActiveItemMenu.IsDisposed) ActiveItemMenu.Close();
             if (_nativeWindowShownOnce && IsHandleCreated)
                 NativeMethods.ShowWindow(Handle, ShowWindowCommands.Hide);
             else Hide();
@@ -439,6 +547,7 @@ namespace WGestures.App.QuickPanel
             button.DragEnter += TileDragEnter;
             button.DragDrop += TileDragDrop;
             button.MouseUp += TileMouseUp;
+            button.MouseWheel += delegate(object sender, MouseEventArgs e) { OnMouseWheel(e); };
             button.KeyUp += delegate(object sender, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space)
@@ -469,6 +578,13 @@ namespace WGestures.App.QuickPanel
                 _expand.Text = _expanded ? "完成" : "展开";
                 _tooltip.SetToolTip(_expand, _expanded ? "收起末尾空行" : "显示全部 16 个位置");
                 _count.Text = _config.Slots.Count(item => item != null) + " 个快捷项";
+                var pageIndex = _config.Pages.FindIndex(page => page.Id == _config.ActivePageId);
+                _pageNumber.Text = (pageIndex + 1) + " / " + _config.Pages.Count;
+                _pageNumber.AccessibleName = "第 " + (pageIndex + 1) + " 页，共 " + _config.Pages.Count + " 页";
+                _tooltip.SetToolTip(_pageNumber, _pageNumber.AccessibleName + "：" + _config.ActivePage.Name);
+                _previousPage.Enabled = pageIndex > 0;
+                _nextPage.Enabled = pageIndex + 1 < _config.Pages.Count;
+                _deletePage.Enabled = _config.Pages.Count > 1;
                 LayoutPanel();
             }
             finally { _grid.ResumeLayout(true); }
@@ -509,33 +625,24 @@ namespace WGestures.App.QuickPanel
 
         internal void HandleTileDrop(int index, IList<string> paths)
         {
-            if (_config == null || paths == null || paths.Count == 0) return;
-            if (_config.Slots[index] != null)
+            if (_config == null || paths == null || paths.Count == 0 || index < 0 || index >= PanelConfig.SlotCount) return;
+            var pageId = _config.ActivePageId;
+            PanelAction(delegate
             {
-                ReportError("第 " + (index + 1) + " 个格子已配置：请先右键删除，或拖到空格子。");
-                return;
-            }
-            var slot = index;
-            foreach (var path in paths)
-            {
-                while (slot < PanelConfig.SlotCount && _config.Slots[slot] != null) slot++;
-                if (slot >= PanelConfig.SlotCount)
+                var latest = LoadPageForEdit(pageId);
+                if (latest.Slots[index] != null)
+                    throw new InvalidOperationException("第 " + (index + 1) + " 个格子已配置：请先右键删除，或拖到空格子。");
+                var slot = index;
+                foreach (var path in paths)
                 {
-                    ReportError("没有更多空格子可以放置拖入的目标。");
-                    break;
+                    while (slot < PanelConfig.SlotCount && latest.Slots[slot] != null) slot++;
+                    if (slot >= PanelConfig.SlotCount) { ReportError("没有更多空格子可以放置拖入的目标。"); break; }
+                    var item = ItemForDroppedPath(path);
+                    if (item == null) { ReportError("无法识别拖入的目标：" + path); continue; }
+                    latest.Slots[slot++] = item;
                 }
-                var item = ItemForDroppedPath(path);
-                if (item == null)
-                {
-                    ReportError("无法识别拖入的目标：" + path);
-                    continue;
-                }
-                _config.Slots[slot] = item;
-                slot++;
-            }
-            _store.Save(_config);
-            _tilesDirty = true;
-            UpdateTiles();
+                SaveAndRefresh(latest);
+            });
         }
 
         private static PanelItem ItemForDroppedPath(string path)
@@ -568,34 +675,42 @@ namespace WGestures.App.QuickPanel
 
         private void ShowItemMenu(Control owner, int index, PanelItem item)
         {
+            var pageId = _config.ActivePageId;
             var menu = new ContextMenuStrip();
             if (item == null)
             {
-                AddCreateMenuItem(menu, index, "启动软件", PanelItemTypes.Application);
-                AddCreateMenuItem(menu, index, "打开文件", PanelItemTypes.File);
-                AddCreateMenuItem(menu, index, "打开文件夹", PanelItemTypes.Folder);
-                AddCreateMenuItem(menu, index, "打开网址", PanelItemTypes.Url);
+                AddCreateMenuItem(menu, pageId, index, "启动软件", PanelItemTypes.Application);
+                AddCreateMenuItem(menu, pageId, index, "打开文件", PanelItemTypes.File);
+                AddCreateMenuItem(menu, pageId, index, "打开文件夹", PanelItemTypes.Folder);
+                AddCreateMenuItem(menu, pageId, index, "打开网址", PanelItemTypes.Url);
             }
             else
             {
                 var edit = new ToolStripMenuItem("编辑");
-                edit.Click += delegate { RunAfterMenuClosed(menu, delegate { EditItem(index); }); };
+                edit.Click += delegate { RunAfterMenuClosed(menu, delegate { EditPageItem(pageId, index, null); }); };
                 menu.Items.Add(edit);
                 var delete = new ToolStripMenuItem("删除");
                 delete.Click += delegate { RunAfterMenuClosed(menu, delegate
                 {
-                    _config.Slots[index] = null;
-                    _store.Save(_config);
-                    _tilesDirty = true;
-                    UpdateTiles();
+                    PanelAction(delegate
+                    {
+                        var latest = LoadPageForEdit(pageId);
+                        EnsureUnchanged(latest.Slots[index], item);
+                        latest.Slots[index] = null;
+                        SaveAndRefresh(latest);
+                    });
                 }); };
                 menu.Items.Add(delete);
             }
             _editing = true;
             ActiveItemMenu = menu;
+            PublishInputState();
+            menu.LocationChanged += delegate { PublishInputState(); };
+            menu.SizeChanged += delegate { PublishInputState(); };
             menu.Closed += delegate
             {
                 _editing = false;
+                PublishInputState();
                 // ToolStrip's modal filter still references the drop-down
                 // during Closed. Disposing it synchronously can crash later
                 // when a modal editor or settings window changes activation.
@@ -603,21 +718,23 @@ namespace WGestures.App.QuickPanel
                 {
                     if (!menu.IsDisposed) menu.Dispose();
                     if (ReferenceEquals(ActiveItemMenu, menu)) ActiveItemMenu = null;
+                    PublishInputState();
                     if (!_menuActionPending) CloseIfInactive();
                 }));
             };
             menu.Show(owner, owner.PointToClient(Cursor.Position));
+            PublishInputState();
             Trace.WriteLine("CrossGestures quick panel context menu shown: slot=" + index +
                             ", items=" + menu.Items.Count);
         }
 
         private void AddCreateMenuItem(
-            ContextMenuStrip menu, int index, string text, string type)
+            ContextMenuStrip menu, string pageId, int index, string text, string type)
         {
             var create = new ToolStripMenuItem(text);
             create.Click += delegate
             {
-                RunAfterMenuClosed(menu, delegate { EditItem(index, type); });
+                RunAfterMenuClosed(menu, delegate { EditPageItem(pageId, index, type); });
             };
             menu.Items.Add(create);
         }
@@ -625,11 +742,12 @@ namespace WGestures.App.QuickPanel
         private void RunAfterMenuClosed(ContextMenuStrip menu, Action action)
         {
             _menuActionPending = true;
+            PublishInputState();
             menu.Close();
             BeginInvoke(new Action(delegate
             {
                 try { action(); }
-                finally { _menuActionPending = false; }
+                finally { _menuActionPending = false; PublishInputState(); }
             }));
         }
 
@@ -641,23 +759,125 @@ namespace WGestures.App.QuickPanel
 
         private void EditItem(int index, string initialType = null)
         {
+            EditPageItem(_config.ActivePageId, index, initialType);
+        }
+
+        private void EditPageItem(string pageId, int index, string initialType)
+        {
             _editing = true;
+            PublishInputState();
             try
             {
-                using (var dialog = new PanelItemDialog(_config.Slots[index], initialType))
+                PanelAction(delegate
                 {
-                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                    _config.Slots[index] = dialog.DeleteRequested ? null : dialog.ResultItem;
-                    _store.Save(_config);
-                    _tilesDirty = true;
-                    UpdateTiles();
-                }
+                    var current = LoadPageForEdit(pageId).Slots[index];
+                    using (var dialog = new PanelItemDialog(current, initialType))
+                    {
+                        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                        var latest = LoadPageForEdit(pageId);
+                        EnsureUnchanged(latest.Slots[index], current);
+                        latest.Slots[index] = dialog.DeleteRequested ? null : dialog.ResultItem;
+                        SaveAndRefresh(latest);
+                    }
+                });
             }
             finally
             {
                 _editing = false;
+                PublishInputState();
                 if (_panelVisible) Activate();
             }
+        }
+
+        private static void EnsureUnchanged(PanelItem current, PanelItem expected)
+        {
+            if (Newtonsoft.Json.JsonConvert.SerializeObject(current) != Newtonsoft.Json.JsonConvert.SerializeObject(expected))
+                throw new InvalidOperationException("此快捷项已在其他窗口中修改，请重新打开后编辑。");
+        }
+
+        private PanelConfig LoadPageForEdit(string pageId)
+        {
+            var latest = _store.Load();
+            if (!latest.Pages.Any(page => page.Id == pageId))
+                throw new InvalidOperationException("当前页面已被删除，请重新打开面板。");
+            latest.ActivePageId = pageId;
+            return latest;
+        }
+
+        private void SaveAndRefresh(PanelConfig latest)
+        {
+            _store.Save(latest);
+            _config = latest;
+            _configStamp = File.GetLastWriteTimeUtc(_store.Path);
+            _tilesDirty = true;
+            UpdateTiles();
+        }
+
+        private void PanelAction(Action action)
+        {
+            try { action(); }
+            catch (Exception error) { ReportError(error.Message); }
+        }
+
+        private bool CanChangePage { get { return _config != null && !_editing && !_menuActionPending && !MenuActive; } }
+
+        private void ChangePage(int direction)
+        {
+            if (!CanChangePage || direction == 0) return;
+            var pageId = _config.ActivePageId;
+            PanelAction(delegate
+            {
+                var latest = LoadPageForEdit(pageId);
+                var index = latest.Pages.FindIndex(page => page.Id == pageId);
+                var target = Math.Max(0, Math.Min(latest.Pages.Count - 1, index + Math.Sign(direction)));
+                if (target == index) return;
+                latest.ActivePageId = latest.Pages[target].Id;
+                SaveAndRefresh(latest);
+            });
+        }
+
+        private void AddPage()
+        {
+            if (!CanChangePage) return;
+            PanelAction(delegate
+            {
+                var latest = _store.Load();
+                var id = "page-" + Guid.NewGuid().ToString("N");
+                latest.Pages.Add(PanelConfig.NewPage(id, "第 " + (latest.Pages.Count + 1) + " 页"));
+                latest.ActivePageId = id;
+                SaveAndRefresh(latest);
+            });
+        }
+
+        private void DeletePage()
+        {
+            if (!CanChangePage || _config.Pages.Count <= 1) return;
+            var pageId = _config.ActivePageId;
+            _editing = true; PublishInputState();
+            try
+            {
+                if (MessageBox.Show(this, "删除当前页及其中的所有快捷项？", "删除页面",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                PanelAction(delegate
+                {
+                    var latest = _store.Load();
+                    var index = latest.Pages.FindIndex(page => page.Id == pageId);
+                    if (index < 0) throw new InvalidOperationException("当前页面已被删除，请重新打开面板。");
+                    if (latest.Pages.Count <= 1) return;
+                    latest.Pages.RemoveAt(index);
+                    if (latest.ActivePageId == pageId)
+                        latest.ActivePageId = latest.Pages[Math.Max(0, index - 1)].Id;
+                    SaveAndRefresh(latest);
+                });
+            }
+            finally { _editing = false; PublishInputState(); if (_panelVisible) Activate(); }
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (e is HandledMouseEventArgs handled)
+            { if (handled.Handled) return; handled.Handled = true; }
+            if (e.Delta != 0) ChangePage(e.Delta < 0 ? 1 : -1);
         }
 
         private void Execute(PanelItem item)
@@ -822,12 +1042,16 @@ namespace WGestures.App.QuickPanel
         private static string TileTooltip(PanelItem item)
         {
             if (item == null) return "右键新建格子，或把文件拖进来";
-            if (!string.IsNullOrWhiteSpace(item.Description)) return item.Description;
             var label = item.Type == PanelItemTypes.Application ? "启动软件"
                 : item.Type == PanelItemTypes.File ? "打开文件"
                 : item.Type == PanelItemTypes.Folder ? "打开文件夹"
                 : "打开网址";
-            return label + "：" + item.Target;
+            var detail = !string.IsNullOrWhiteSpace(item.Description)
+                ? item.Description : label + "：" + item.Target;
+            // Two lines can still truncate very long names; keep the full name
+            // available on hover without losing the description/target hint.
+            return string.IsNullOrWhiteSpace(item.Label) ? detail
+                : item.Label + Environment.NewLine + detail;
         }
 
         private static Bitmap PlusIcon(int size)
@@ -1077,10 +1301,14 @@ namespace WGestures.App.QuickPanel
             catch (DllNotFoundException) { dpiX = dpiY = 96; }
             catch (EntryPointNotFoundException) { dpiX = dpiY = 96; }
             var workingArea = Screen.FromPoint(point).WorkingArea.Size;
-            if (_appliedDpi == dpiX && _appliedWorkingAreaSize == workingArea) return;
+            var percent = NormalizeScalePercent(_getScalePercent());
+            if (_appliedDpi == dpiX && _appliedWorkingAreaSize == workingArea &&
+                _appliedScalePercent == percent) return;
             _appliedDpi = dpiX;
             _appliedWorkingAreaSize = workingArea;
-            _scale = CalculateLayoutScale(workingArea, dpiX);
+            _appliedScalePercent = percent;
+            _baseScale = CalculateLayoutScale(workingArea, dpiX);
+            _scale = CalculatePanelScale(workingArea, dpiX, percent);
             SuspendLayout();
             _grid.SuspendLayout();
             try
@@ -1093,6 +1321,23 @@ namespace WGestures.App.QuickPanel
                 ResumeLayout(false);
             }
             Trace.WriteLine("CrossGestures quick panel DPI: " + dpiX + ", scale=" + _scale);
+        }
+
+        internal static int NormalizeScalePercent(object value)
+        {
+            if (!(value is int) && !(value is long)) return 100;
+            var percent = Convert.ToInt64(value);
+            return percent >= 50 && percent <= 200 ? (int)percent : 100;
+        }
+
+        internal static float CalculatePanelScale(Size workingArea, uint dpiX, int percent)
+        {
+            var requested = CalculateLayoutScale(workingArea, dpiX) * (NormalizeScalePercent(percent) / 100F);
+            // Reserve the four-row extent so expanding never changes scale or
+            // moves tiles beyond the selected monitor's usable area.
+            var fits = Math.Min(workingArea.Width / (float)LogicalWidth,
+                workingArea.Height / (94F + 88F * 4));
+            return Math.Min(requested, fits);
         }
 
         internal static float CalculateLayoutScale(Size workingArea, uint dpiX)

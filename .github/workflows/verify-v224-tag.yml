@@ -1,0 +1,46 @@
+name: Verify published v2.2.4 source tag
+on:
+  push:
+    branches: [codex/verify-v2.2.4-release]
+permissions:
+  contents: write
+jobs:
+  verify-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4f5fefde73a3178c335b829e92acea4000eb7238
+      - name: Match the published attachments and tag to the tested release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=v2.2.4
+          expected=4f5fefde73a3178c335b829e92acea4000eb7238
+          previous=7165dd2594ac41706a392a39bed54f974ab4465a
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/verified-release.json"
+          python3 - "$RUNNER_TEMP/verified-release.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              release = json.load(f)
+          expected = {
+              'CrossGestures-2.2.4.0-x64-Windows-Setup.exe': 'a43441bd1f1d6a649bf89021094c49bb281bceb29a7dd2ebfea43f5788d9e20d',
+              'wgestures_2.2.4_all.deb': 'f107238133d76c098a2356d87391cfdc0488b7d8842c73a89c26a7a9a4e872cf',
+              'CrossGestures-2.2.4-source.zip': '00a3e82bc06e8ecda8aa375a325fe01dc41a60fb397a91698bb1c64406208e7f',
+              'TEST-REPORT.txt': '13d18c7640ad5bb098f52f5d3e5585297857e05c3200815dc95316fe73b36edc',
+              'SHA256SUMS': 'ad5b96b2d14bc3b87fd49b0ef44348880818952ab134bc9ec52741290bdbcf18',
+          }
+          actual = {a['name']: a['digest'] for a in release['assets'] if a['state'] == 'uploaded'}
+          assert actual == {name: 'sha256:' + digest for name, digest in expected.items()}, actual
+          assert not release['draft'] and not release['prerelease'] and not release.get('immutable')
+          print('All five published SHA-256 digests match the tested artifacts.')
+          PY
+          test "$(git rev-parse HEAD)" = "$expected"
+          current=$(git ls-remote origin "refs/tags/$tag" | cut -f1)
+          if [ "$current" = "$previous" ]; then
+            git push --force-with-lease="refs/tags/$tag:$previous" origin "$expected:refs/tags/$tag"
+          fi
+          test "$(git ls-remote origin "refs/tags/$tag" | cut -f1)" = "$expected"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')" = "$tag"
+          echo "Verified exact release tag, latest release, and all five assets."

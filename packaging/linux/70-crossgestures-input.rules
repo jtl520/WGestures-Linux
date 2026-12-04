@@ -1,4 +1,7 @@
-# Access is assigned by logind to the active local desktop user. Keyboard event
-# devices and absolute-coordinate touchpads are not requested by this rule.
+# Access is assigned by logind to the active local desktop user. Only relative
+# mice are grabbed. Keyboard/touchpad events are observed without grabbing for
+# the optional Ctrl-tap shortcut and for rejecting Ctrl+pointer combinations.
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"
 SUBSYSTEM=="misc", KERNEL=="uinput", TAG+="uaccess", OPTIONS+="static_node=uinput"

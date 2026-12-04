@@ -146,13 +146,60 @@ export class PanelStore {
     constructor(path = null) {
         this.path = path || getPanelConfigPath();
         this.directory = GLib.path_get_dirname(this.path);
+        this._lockProcess = null;
     }
 
     load() {
-        return loadConfiguration(this, normalizePanel, createDefaultPanel, [1, PANEL_SCHEMA_VERSION]);
+        return this._withLock(() => loadConfiguration(this, normalizePanel, createDefaultPanel, [1, PANEL_SCHEMA_VERSION]));
+    }
+
+    _withLock(operation) {
+        if (this._lockProcess)
+            return operation();
+        const flock = GLib.find_program_in_path('flock');
+        if (!flock)
+            throw new Error('面板保存需要 util-linux 提供的 flock');
+        GLib.mkdir_with_parents(this.directory, 0o700);
+        // Same persistent lock file as Python's LOCK_EX | LOCK_NB. Closing
+        // stdin (including Shell process death) releases the kernel lock.
+        const process = Gio.Subprocess.new([flock, '-n', '-E', '75', '--',
+            `${GLib.canonicalize_filename(this.path, null)}.lock`, 'sh', '-c',
+            'printf "locked\\n"; read -r ignored || :'],
+        Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE);
+        try {
+            const stream = new Gio.DataInputStream({base_stream: process.get_stdout_pipe()});
+            let line;
+            try { [line] = stream.read_line_utf8(null); }
+            finally { stream.close(null); }
+            if (line !== 'locked') {
+                process.wait(null);
+                if (process.get_if_exited() && process.get_exit_status() === 75)
+                    throw new Error('面板正在保存，请稍后重试');
+                throw new Error('无法取得面板配置锁');
+            }
+            this._lockProcess = process;
+            return operation();
+        } finally {
+            this._lockProcess = null;
+            try { process.get_stdin_pipe().close(null); }
+            finally { process.wait(null); }
+        }
+    }
+
+    update(mutate) {
+        return this._withLock(() => {
+            const config = this.load().config;
+            if (mutate(config) === false)
+                return {config, changed: false};
+            return {config: this.save(config), changed: true};
+        });
     }
 
     save(config, createBackup = true) {
+        return this._withLock(() => this._save(config, createBackup));
+    }
+
+    _save(config, createBackup) {
         const normalized = normalizePanel(config).config;
         GLib.mkdir_with_parents(this.directory, 0o700);
         if (createBackup) backupBeforeSave(this, normalizePanel, [1, PANEL_SCHEMA_VERSION]);

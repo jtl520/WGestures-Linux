@@ -10,6 +10,8 @@ function check(value, message) { if (!value) throw new Error(message); }
 
 export async function run() {
     await Scripting.sleep(1000);
+    Main.overview.hide();
+    await Scripting.sleep(250);
     check(GLib.get_user_config_dir() !== GLib.build_filenamev([GLib.get_home_dir(), '.config']),
         'This test requires a private configuration');
     const record = Main.extensionManager.lookup('wgestures@yingdev.com');
@@ -35,7 +37,7 @@ export async function run() {
     const verify = expanded => {
         check(panel.visible && panel._expanded === expanded, 'Incorrect expansion state');
         check(panel.actor.get_children().length === (expanded ? 6 : 3), 'Incorrect visible rows');
-        check(Main.modalCount === initialModals + 1, 'Incorrect modal grab count');
+        check(Main.modalCount === initialModals, 'Incorrect modal grab count');
     };
     Main.overview.hide();
     const fixture = panel._store.load().config;

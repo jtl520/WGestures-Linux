@@ -1,6 +1,7 @@
 {
   "uuid": "wgestures@yingdev.com",
   "name": "CrossGestures",
+  "version-name": "2.2.4",
   "description": "Global mouse gestures using runtime input capabilities",
   "shell-version": [
     "45",

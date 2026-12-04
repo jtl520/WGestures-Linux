@@ -214,7 +214,18 @@ internal static class WindowsRegressionSmoke
         Directory.CreateDirectory(directory);
         try
         {
-            ConfigurationRecovery(Assembly.LoadFrom(Path.GetFullPath(args[0])), directory);
+            var app = Assembly.LoadFrom(Path.GetFullPath(args[0]));
+            var settings = app.GetType("WGestures.App.AppSettings", true);
+            var envProfile = Environment.GetEnvironmentVariable("CROSSGESTURES_USER_DATA_DIRECTORY");
+            try
+            {
+                Environment.SetEnvironmentVariable("CROSSGESTURES_USER_DATA_DIRECTORY", null);
+                var path = (string)settings.GetProperty("UserDataDirectory", Static).GetValue(null, null);
+                Check(path == Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "YingDev.com", "WGestures", "2.2.3.0"), "Product update would switch the user's profile");
+            }
+            finally { Environment.SetEnvironmentVariable("CROSSGESTURES_USER_DATA_DIRECTORY", envProfile); }
+            ConfigurationRecovery(app, directory);
             TranslationInvariantRecognition();
             MatchingSideButtonRelease();
             PauseCancelsCapture();

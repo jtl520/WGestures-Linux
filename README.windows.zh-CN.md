@@ -21,7 +21,7 @@ Windows 版本不要求 WSL。安装包内置 WebView2 离线运行库，缺少�
 从 GitHub Releases 下载：
 
 ```text
-CrossGestures-2.2.3.0-Windows-Setup.exe
+CrossGestures-2.2.4.0-x64-Windows-Setup.exe
 ```
 
 通用安装包包含 x86 和 x64 WebView2 运行库，并按当前系统选择。文件名含 `-x64-`
@@ -54,7 +54,7 @@ Windows 公开构建没有原作者的 UIAccess 私钥证书，因此使用管�
 ## 卸载
 
 在“设置 → 应用 → 已安装的应用”中搜索完整名称
-`CrossGestures version 2.2.3.0`。如果应用列表没有及时刷新，可直接运行：
+`CrossGestures version 2.2.4.0`。如果应用列表没有及时刷新，可直接运行：
 
 ```powershell
 Stop-Process -Name CrossGestures -Force -ErrorAction SilentlyContinue
@@ -65,14 +65,26 @@ Stop-Process -Name CrossGestures -Force -ErrorAction SilentlyContinue
 `%LOCALAPPDATA%\YingDev.com\WGestures\` 下的用户手势。确定不再使用时再清理该
 目录；建议先导出 `.cgestures` 跨平台备份。
 
-## 中键紧凑快捷面板
+## 紧凑快捷面板
 
 在设置的“常规”页勾选“中键面板”后，短按并释放中键会在鼠标附近显示
 四列紧凑面板，末尾空行自动收起，每页保留 16 个位置。点击“展开”可显示当前页全部位置，每次打开按“默认状态”设置折叠或展开。
-底部左右按钮或滚轮翻页，“＋”新增空白页，删除页按钮确认删除当前页（最后一页不可删除）；重新打开和重启后记住当前页。空格点击或右键直接显示“启动软件、打开文件、打开文件夹、打开网址”，已有
+底部左右按钮或滚轮翻页，“＋”新增空白页，删除页按钮确认删除当前页（最后一页不可删除）；重新打开和重启后记住当前页。空格点击或右键直接显示“启动软件、打开文件、打开文件夹、打开网址、运行命令”，已有
 格子右键可编辑或删除；支持启动 EXE/Windows 快捷方式、用默认程序打开文件、
 用资源管理器打开文件夹，以及打开 HTTP/HTTPS
 网址。再次中键、Esc、点击面板外或执行格子都会关闭面板。
+
+“运行命令”在 PowerShell 终端中执行，默认保留窗口查看输出。可直接填写完整命令，
+或填写 `python {file}`、`java -jar {file}` 并选择脚本或文件；`{file}` 单独作为参数，
+路径中的空格和特殊字符会自动引用。没有占位符时，所选文件会追加到命令末尾。
+命令、文件、工作目录和“执行后保留终端”均随格子保存，编辑保存时不会执行。
+
+“常规 → 快捷面板 → 单击 Ctrl 切换面板”默认开启。单独短按并松开左或右 Ctrl 显示面板，再按一次关闭；关闭中键入口后仍可使用。Ctrl+C／V 等组合键、长按、Ctrl 加鼠标点击或滚轮不触发；菜单、编辑和拖动期间不切换。原 Ctrl 按键保持透传。
+
+页内拖动格子到空位会移动，拖到已有格子会交换；拖出面板或按 Esc 取消。
+右键“复制／剪切”后可翻页“粘贴”，完整保留目标、参数、工作目录、说明和启动选项；
+粘贴到已有格子需确认替换。获得焦点的格子支持 Ctrl+C／X／V。剪切项先变淡，
+成功粘贴后才从原位移除；关闭面板保留复制内容，退出程序后清空。
 
 还可以把 EXE/快捷方式、文件或文件夹从资源管理器直接拖到空格子快速创建条目；
 一次拖入多个目标时会依次填入后续空格子，拖到已配置的格子会被拒绝，不会覆盖。
@@ -104,7 +116,7 @@ Windows 设置的导出对话框默认生成 `.cgestures`，Ubuntu/Kali 的“�
 配置中的手势。Linux 导出的同格式文件也可在 Windows 导入。快捷键、复制/粘贴、
 常用窗口动作、网址、暂停和空动作可直接迁移。平台专属的 CMD、Lua、Shell 命令、
 Desktop ID、Windows 文件路径和修饰/滚轮手势会在兼容性报告中列为跳过，不会被
-自动执行。若要无损保存所有 Windows 专属设置，请在导出类型中改选 `.wgb` 完整备份。
+自动执行。若要无损保存所有 Windows 专属设置，请在“导入与恢复 → 完整备份”中导出 `.wgb`。
 
 ## Windows 11 注意事项
 
@@ -154,7 +166,7 @@ Desktop ID、Windows 文件路径和修饰/滚轮手势会在兼容性报告中�
 产物位于：
 
 ```text
-build\windows\CrossGestures-2.2.3.0-Windows-Setup.exe
+build\windows\CrossGestures-2.2.4.0-x64-Windows-Setup.exe
 ```
 
 原 `WGInstall` WixSharp/MSI 工程仍作为历史参考保留，但默认解决方案构建不再执行
@@ -197,9 +209,21 @@ CI 仅记录这项诊断结果。截图与 JSON 结果保存在 `build/` 对应�
 失败会阻止安装。应用启动失败时保留修复提示，不使用另一套旧设置。
 .NET Framework 4.8 的运行前提仍保留。检测 API 存在不等于已验证输入权限或安全桌面。
 
+Windows 的 Ctrl 入口使用低级键盘钩子，不需要 Linux 的设备授权规则。
+安装、升级后的首次启动会检查钩子是否实际安装成功；键盘监听失败时，
+设置页的“单击 Ctrl 切换面板”和托盘提示会说明原因与处理方法。
+仅键盘监听失败时仍保留可用的鼠标手势和中键面板。
+遇到提示时先退出并重新启动 CrossGestures，确认同意 UAC 提权；
+若仍失败，按提示检查安全软件拦截或运行下面的诊断命令，保留具体错误码。
+
 ```powershell
 Start-Process .\CrossGestures.exe -ArgumentList '--diagnose', '--output=C:\Temp\capabilities.json' -Wait
 ```
+
+诊断报告中的 `inputHooks` 是诊断进程临时安装鼠标、键盘钩子的实际结果；
+`probeScope=diagnostic-process` 表示它不代替已运行实例的状态，
+`inputDelivery=not-probed` 表示没有模拟或读取用户按键来验证输入事件到达。
+钩子安装成功后仍应在正常桌面轻按并松开 Ctrl 验证面板，锁屏及 UAC 安全桌面不属于面板工作范围。
 
 `tools/Test-WindowsCapabilities.ps1` 覆盖接口缺失与回退，并在 Windows CI 中运行原生探测；
 原有鼠标/面板实机测试继续保留。Linux 本机不能替代 Windows 实机验证。

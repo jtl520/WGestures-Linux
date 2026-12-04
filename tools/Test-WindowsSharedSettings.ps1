@@ -15,11 +15,14 @@ foreach ($name in @('WGestures.Core.dll', 'WGestures.Common.dll', 'WGestures.Vie
 $arguments = @('/nologo', '/target:exe', "/out:$executable")
 $arguments += $references | ForEach-Object { "/reference:$_" }
 $arguments += Join-Path $PSScriptRoot 'WindowsSharedSettingsSmoke.cs'
+$previousInventory = $env:CROSSGESTURES_SETTINGS_INVENTORY_SCRIPT
 try {
     & $compiler @arguments
     if ($LASTEXITCODE -ne 0) { throw 'Shared settings test compilation failed.' }
+    $env:CROSSGESTURES_SETTINGS_INVENTORY_SCRIPT = Join-Path $PSScriptRoot 'settings-ui-inventory.js'
     & $executable $OutputDirectory
     if ($LASTEXITCODE -ne 0) { throw 'Shared settings native/UI test failed.' }
 } finally {
+    $env:CROSSGESTURES_SETTINGS_INVENTORY_SCRIPT = $previousInventory
     Remove-Item -LiteralPath $executable -Force -ErrorAction SilentlyContinue
 }

@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -42,6 +43,17 @@ class SettingsServiceTests(unittest.TestCase):
         self.assertEqual("ShortcutAction", gestures[0]["action"]["type"])
         self.assertEqual("CopyAction", gestures[1]["action"]["type"])
 
+    def test_renaming_a_gesture_preserves_its_disabled_action(self):
+        config = create_default_config()
+        gesture = config["globalProfile"]["gestures"][0]
+        action = next(item for item in config["actions"] if item["id"] == gesture["actionId"])
+        action["enabled"] = False
+        self.store.save(config)
+        snapshot = self.change("gestureSave", profileId="global", id=gesture["id"],
+                               name="Renamed", button=gesture["button"],
+                               directions=gesture["directions"], action={"type": action["type"]})
+        self.assertFalse(snapshot["profiles"][0]["gestures"][0]["action"]["enabled"])
+
     def test_duplicate_and_invalid_gestures_do_not_mutate_disk(self):
         self.service.snapshot()
         before = Path(self.store.path).read_bytes()
@@ -73,6 +85,68 @@ class SettingsServiceTests(unittest.TestCase):
         self.change("profileDelete", id=identity)
         self.assertEqual(1, len(self.service.snapshot()["profiles"]))
 
+    def test_linux_full_backup_round_trip_preserves_all_native_data(self):
+        from wgestures.panel import PanelStore, add_panel_page
+        self.service.panel_store = panel = PanelStore(os.path.join(self.temp.name, "panel.json"))
+        page = panel.load()["config"]
+        add_panel_page(page)["name"] = "自定义页面"
+        panel.save(page)
+        self.change("profileSave", name="Editor", enabled=False, inheritGlobal=False,
+                    matchers=[{"type": "wmClass", "value": "editor"},
+                              {"type": "desktopId", "value": "editor.desktop"}])
+        self.change("gestureSave", profileId="global", name="测试脚本", button="x1", directions=["left"],
+                    action={"type": "CommandAction", "command": "true"})
+        self.change("setting", key="enabled", value=False)
+        self.change("setting", key="ctrl-panel-enabled", value=False)
+        backup = self.service.export_full()
+        self.change("reset")
+        self.change("setting", key="ctrl-panel-enabled", value=True)
+        self.change("setting", key="enabled", value=True)
+        page["pages"][1]["name"] = "临时页面"
+        panel.save(page)
+        preview = self.service.prepare_full_import(backup)
+        self.assertIn("2 个面板页面", preview["message"])
+        self.assertEqual("临时页面", panel.load()["config"]["pages"][1]["name"])
+        self.change("fullImportApply", token=preview["token"])
+        self.assertEqual(json.loads(backup), json.loads(self.service.export_full()))
+        with self.assertRaisesRegex(ValueError, "失效"):
+            self.change("fullImportApply", token=preview["token"])
+
+    def test_full_restore_rejects_invalid_backup_and_intervening_panel_edit(self):
+        from wgestures.panel import PanelStore
+        self.service.panel_store = panel = PanelStore(os.path.join(self.temp.name, "panel.json"))
+        backup = self.service.export_full()
+        preview = self.service.prepare_full_import(backup)
+        config = panel.load()["config"]
+        config["pages"][0]["name"] = "新页面名"
+        panel.save(config)
+        with self.assertRaisesRegex(ValueError, "预览后"):
+            self.change("fullImportApply", token=preview["token"])
+        original = self.service.export_full()
+        for invalid in ({"settings": {}}, {"format": "windows"}, {"panel": {}}, {"gestures": []},
+                        {"version": 2}, {"settings": dict(json.loads(backup)["settings"], paused=1)}):
+            with self.assertRaises(ValueError):
+                self.service.prepare_full_import(json.dumps(dict(json.loads(backup), **invalid)))
+            self.assertEqual(original, self.service.export_full())
+
+    def test_full_restore_io_failure_rolls_back_gestures_panel_and_settings(self):
+        from wgestures.panel import PanelStore
+        self.service.panel_store = PanelStore(os.path.join(self.temp.name, "panel.json"))
+        original = self.service.export_full()
+        backup = json.loads(original)
+        backup["gestures"]["globalProfile"]["name"] = "待恢复"
+        backup["panel"]["pages"][0]["name"] = "待恢复页面"
+        backup["settings"].update({"paused": True, "panel-scale": 135})
+        preview = self.service.prepare_full_import(json.dumps(backup))
+        set_value = self.settings.set
+        def fail_once(key, value):
+            if key == "panel-scale" and value == 135:
+                raise OSError("模拟写入失败")
+            set_value(key, value)
+        with mock.patch.object(self.settings, "set", side_effect=fail_once), self.assertRaises(OSError):
+            self.change("fullImportApply", token=preview["token"])
+        self.assertEqual(original, self.service.export_full())
+
     def test_selected_export_does_not_include_other_profiles(self):
         snapshot = self.change("profileSave", name="Editor", enabled=True, inheritGlobal=True, matchers=[{"type": "wmClass", "value": "Editor"}])
         identity = snapshot["profiles"][1]["id"]
@@ -98,6 +172,61 @@ class SettingsServiceTests(unittest.TestCase):
         self.assertEqual(4.0, self.settings.get("path-width"))
         self.change("setting", key="path-width", value=6.5)
         self.assertEqual(6.5, self.settings.get("path-width"))
+
+    def test_ctrl_panel_is_independent_and_keeps_one_usable_entry(self):
+        self.assertIs(self.service.snapshot()["settings"]["ctrl-panel-enabled"], True)
+        self.change("setting", key="middle-panel-enabled", value=False)
+        self.change("setting", key="trigger-buttons", value=[])
+        with self.assertRaisesRegex(ValueError, "面板入口"):
+            self.change("setting", key="ctrl-panel-enabled", value=False)
+        self.assertIs(self.settings.get("ctrl-panel-enabled"), True)
+        self.change("setting", key="middle-panel-enabled", value=True)
+        self.change("setting", key="ctrl-panel-enabled", value=False)
+        self.assertIs(self.service.snapshot()["settings"]["ctrl-panel-enabled"], False)
+        with self.assertRaises(ValueError):
+            self.change("setting", key="ctrl-panel-enabled", value="true")
+
+    def test_only_explicit_resume_from_disabled_activates_the_backend(self):
+        activate = mock.Mock(side_effect=RuntimeError("permission denied"))
+        self.service.activate_backend = activate
+        self.change("setting", key="paused", value=True)
+        self.change("setting", key="paused", value=False)
+        self.change("setting", key="enabled", value=False)
+        self.change("setting", key="paused", value=True)
+        activate.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "permission denied"):
+            self.change("setting", key="paused", value=False)
+        self.assertFalse(self.settings.get("enabled"))
+        self.assertTrue(self.settings.get("paused"))
+        activate.side_effect = None
+        self.change("setting", key="paused", value=False)
+        self.assertEqual(2, activate.call_count)
+        self.assertTrue(self.settings.get("enabled"))
+        self.assertFalse(self.settings.get("paused"))
+
+    def test_legacy_disabled_state_is_preserved_until_explicit_resume(self):
+        for paused in (False, True):
+            self.settings.set("enabled", False)
+            self.settings.set("paused", paused)
+            snapshot = self.change("setting", key="show-path", value=False)
+            self.assertFalse(snapshot["settings"]["enabled"])
+            self.assertIs(snapshot["settings"]["paused"], paused)
+            self.assertTrue(snapshot["settings"]["show-command-name"])
+            snapshot = self.change("setting", key="paused", value=False)
+            self.assertTrue(snapshot["settings"]["enabled"])
+            self.assertFalse(snapshot["settings"]["paused"])
+
+    def test_ctrl_keyboard_access_notice_is_specific_to_wayland(self):
+        with mock.patch.dict(os.environ, {"XDG_SESSION_TYPE": "wayland"}), \
+                mock.patch("wgestures.evdev_backend.probe_evdev") as probe:
+            probe.return_value = {"ctrlPanelAvailable": False, "ctrlPanelError": "键盘尚未授权"}
+            self.assertEqual("键盘尚未授权", self.service.snapshot()["capabilities"]["ctrlPanelNotice"])
+            probe.return_value = {"ctrlPanelAvailable": True, "ctrlPanelError": None}
+            self.assertNotIn("ctrlPanelNotice", self.service.snapshot()["capabilities"])
+        with mock.patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11"}), \
+                mock.patch("wgestures.evdev_backend.probe_evdev") as probe:
+            self.assertNotIn("ctrlPanelNotice", self.service.snapshot()["capabilities"])
+            probe.assert_not_called()
 
     def test_skin_choices_validate_and_preserve_gestures(self):
         before = self.service.snapshot()

@@ -6,6 +6,14 @@ the Linux build and do not affect Debian packaging.
 
 ## Supported sessions
 
+The quick panel also has an independent, default-on “单击 Ctrl 切换面板” setting.
+A short standalone press and release of either Ctrl key shows it; another hides it.
+Chords, long holds and Ctrl with mouse buttons/scrolling do not toggle the panel.
+X11 observes XI2 raw input without grabbing Ctrl. Wayland uses read-only evdev
+keyboard observation and needs the updated device-access rule; an older mouse-only
+authorization must be updated with `sudo ./tools/install-device-access.sh`.
+Keyboard events are neither withheld nor logged.
+
 | Environment | Session | Backend | Support level |
 | --- | --- | --- | --- |
 | Linux, relative mouse + uinput access | Wayland | evdev/uinput daemon | Capability detected |
@@ -34,14 +42,27 @@ future GNOME release. Python/GTK and .NET runtime minimums still apply.
 - Right, X1 and X2 gesture triggers; right button is enabled by default.
 - Compact multi-page middle-button panel with four columns and 16 stable slots per page, enabled by default for every desktop user
   (including root sessions), for launching desktop applications and
-  opening files, folders, or HTTP/HTTPS URLs. Middle is never a gesture trigger
+  opening files, folders, HTTP/HTTPS URLs, or running shell commands in a terminal.
+  Command tiles use `/bin/sh` syntax and optionally insert a selected file at a
+  standalone `{file}` placeholder, with its path quoted automatically. Without a
+  placeholder the file is appended as one argument. An optional working directory
+  is supported; otherwise the selected file's directory or the home directory is
+  used. The terminal stays open after execution by default. Saving a tile never
+  executes it. Middle is never a gesture trigger
   while the panel option is enabled. Tiles show the configured description as a
   tooltip, and an application slot with "activate if running" raises the open
   window (matched through /proc) instead of spawning a second instance on both
   the GNOME Shell and GTK3/X11 backends. The GTK3/X11 panel also accepts drag
   and drop: files, folders, `.desktop` launchers and web links dropped on an
   empty tile create matching entries, and multiple drops fill consecutive free
-  slots. The GNOME Wayland panel does not accept drops. While the panel is
+  slots. The GNOME Wayland panel does not accept external file drops.
+  Both backends support dragging a tile within its page: empty targets move it,
+  occupied targets swap it, and Esc or dropping outside cancels. The tile menu
+  supports copy/cut/paste across pages, including all launch fields and options;
+  replacing an occupied target requires confirmation. Focused tiles also accept
+  Ctrl+C/X/V. A cut dims the source and removes it only after a successful paste.
+  The private clipboard survives closing the panel and clears on process exit.
+  While the panel is
   open, right and X button gestures keep working outside the panel surface on
   both backends, and gestures also keep working inside the slot editor's
   input fields (X11); only keys on the panel itself are handed to the tiles.
@@ -121,13 +142,13 @@ sudo apt install build-essential debhelper libglib2.0-bin nodejs npm \
 make -f Makefile.ubuntu check
 make -f Makefile.ubuntu test
 make -f Makefile.ubuntu deb
-lintian ../wgestures_2.2.3_all.deb
+lintian ../wgestures_2.2.4_all.deb
 ```
 
 Install the same `Architecture: all` package on all supported targets:
 
 ```sh
-sudo apt install ../wgestures_2.2.3_all.deb
+sudo apt install ../wgestures_2.2.4_all.deb
 wgestures --diagnose
 ```
 
@@ -166,7 +187,7 @@ account, run the matrix against the built package:
 
 ```powershell
 .\tools\test-matrix.ps1 `
-  -PackagePath ..\wgestures_2.2.3_all.deb `
+  -PackagePath ..\wgestures_2.2.4_all.deb `
   -Ubuntu18User <vm-user> `
   -Ubuntu24Host <physical-host-ip> `
   -Ubuntu24User <physical-host-user>

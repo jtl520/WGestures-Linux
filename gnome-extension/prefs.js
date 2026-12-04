@@ -432,6 +432,12 @@ export default class WGesturesPreferences extends ExtensionPreferences {
         }
 
         const panelGroup = new Adw.PreferencesGroup({title: _('弹出面板')});
+        const ctrlPanel = new Adw.SwitchRow({
+            title: _('单击 Ctrl 切换面板'),
+            subtitle: _('按一次显示，再按一次关闭；组合键不触发'),
+        });
+        this._settings.bind('ctrl-panel-enabled', ctrlPanel, 'active', Gio.SettingsBindFlags.DEFAULT);
+        panelGroup.add(ctrlPanel);
         const panelDefaultState = new Adw.ComboRow({
             title: _('面板默认状态'),
             subtitle: _('每次打开面板时应用'),

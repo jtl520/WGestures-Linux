@@ -10,6 +10,8 @@ namespace WGestures.App
 {
     internal static class AppSettings
     {
+        // The last versioned profile is the permanent location for data and its backups.
+        private const string ProfileDirectoryName = "2.2.3.0";
         public static string UserDataDirectoryOverride { get; set; }
 
         public static string CheckForUpdateUrl
@@ -46,7 +48,7 @@ namespace WGestures.App
                     return System.IO.Path.GetFullPath(overridePath);
                 return System.IO.Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "YingDev.com", "WGestures", Application.ProductVersion);
+                    "YingDev.com", "WGestures", ProfileDirectoryName);
             }
         }
 

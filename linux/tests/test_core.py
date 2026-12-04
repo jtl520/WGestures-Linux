@@ -554,11 +554,18 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertFalse(session_autostart_enabled())
                 with open(disabled_path, "r", encoding="utf-8") as stream:
                     self.assertIn("Hidden=true", stream.read())
+                with open(disabled_path, "r+", encoding="utf-8") as stream:
+                    text = stream.read().replace("Exec=wgestures", "Exec=/opt/user/wgestures")
+                    stream.seek(0)
+                    stream.write(text)
+                    stream.truncate()
                 enabled_path = set_session_autostart(True)
                 self.assertEqual(enabled_path, disabled_path)
                 self.assertTrue(session_autostart_enabled())
                 with open(enabled_path, "r", encoding="utf-8") as stream:
-                    self.assertIn("Hidden=false", stream.read())
+                    text = stream.read()
+                    self.assertIn("Hidden=false", text)
+                    self.assertIn("Exec=/opt/user/wgestures --daemon", text)
         finally:
             shutil.rmtree(directory)
 

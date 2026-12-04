@@ -6,6 +6,7 @@ configuration, shell command, or desktop action is executed as root.
 from __future__ import print_function, unicode_literals
 
 import glob
+import errno
 import json
 import logging
 import os
@@ -15,6 +16,8 @@ import subprocess
 import time
 
 from .config import resolve_gesture
+from .ctrl_tap import CtrlTapTracker
+from .device_access import device_access_command
 from .evdev_input import MouseFilter
 from .settings import Settings
 from .shortcut import _parts as parse_accelerator, copy_accelerator, paste_accelerator
@@ -36,13 +39,65 @@ def eligible(device, ecodes):
             ecodes.BTN_LEFT in caps.get(ecodes.EV_KEY, []))
 
 
+def eligible_observer(device, ecodes):
+    """Keyboards and absolute pointers are observed, never exclusively grabbed."""
+    keys = device.capabilities().get(ecodes.EV_KEY, [])
+    return (not device.name.startswith(PREFIX) and
+            (any(0 < code < ecodes.BTN_MISC for code in keys) or ecodes.BTN_LEFT in keys))
+
+
+def has_control_key(device, ecodes):
+    keys = device.capabilities().get(ecodes.EV_KEY, [])
+    return ecodes.KEY_LEFTCTRL in keys or ecodes.KEY_RIGHTCTRL in keys
+
+
+def _is_keyboard_path(path):
+    # udev properties remain readable even when opening the event node is
+    # denied. Do not mistake an inaccessible mouse/power button for a keyboard.
+    try:
+        properties = subprocess.check_output(
+            ['udevadm', 'info', '--query=property', '--name=' + path],
+            stderr=subprocess.DEVNULL, universal_newlines=True, timeout=2)
+        return 'ID_INPUT_KEYBOARD=1' in properties.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _ctrl_access_error(permission_denied=False):
+    reason = ('缺少键盘读取权限' if permission_denied else
+              '未发现可读取的 Ctrl 键盘（未授权或未连接）')
+    return ('Ctrl 入口不可用：' + reason + '。请确认键盘已连接，并在系统终端执行：' +
+            device_access_command() + '；完成后会自动重新检测，可用 wgestures --diagnose 检查。')
+
+
+def ctrl_panel_notice(probe, enabled=True):
+    """Explain a partial failure without disabling the mouse input backend."""
+    if not enabled:
+        return None
+    # A fresh access probe takes priority over a running older daemon's vague
+    # error (or stale success), especially immediately after a user upgrade.
+    if not probe.get('ctrlPanelAvailable'):
+        return probe.get('ctrlPanelError') or _ctrl_access_error()
+    daemon = probe.get('daemon') or {}
+    if not daemon:
+        return 'Ctrl 入口未就绪：输入进程未运行，请执行 wgestures --enable。'
+    if not daemon.get('ctrlPanelReady'):
+        return 'Ctrl 入口未就绪：' + (daemon.get('ctrlPanelError') or
+            '输入进程尚未接入键盘，请稍后重试；升级后仍不可用时请重新启动 CrossGestures。')
+    return None
+
+
 def probe_evdev():
-    result = {'module': False, 'uinput': False, 'devices': [], 'errors': [], 'daemon': None}
+    result = {'module': False, 'uinput': False, 'devices': [], 'keyboards': [],
+              'unreadableKeyboards': [],
+              'ctrlPanelAvailable': False, 'ctrlPanelError': None, 'errors': [], 'daemon': None}
     try:
         import evdev
         result['module'] = True
     except ImportError:
         result['errors'].append('缺少 python3-evdev')
+        result['ctrlPanelError'] = ('Ctrl 入口不可用：缺少 python3-evdev。请在系统终端执行：' +
+                                    device_access_command())
         return result
     try:
         fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
@@ -56,12 +111,18 @@ def probe_evdev():
             try:
                 if eligible(device, evdev.ecodes):
                     result['devices'].append({'path': path, 'name': device.name})
+                if eligible_observer(device, evdev.ecodes) and has_control_key(device, evdev.ecodes):
+                    result['keyboards'].append({'path': path, 'name': device.name})
             finally:
                 device.close()
-        except OSError:
-            pass
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EPERM) and _is_keyboard_path(path):
+                result['unreadableKeyboards'].append(path)
     if not result['devices']:
         result['errors'].append('未发现可读取的相对坐标鼠标；需要设备授权（触摸板/绝对坐标设备不接管）')
+    result['ctrlPanelAvailable'] = bool(result['keyboards'])
+    if not result['ctrlPanelAvailable']:
+        result['ctrlPanelError'] = _ctrl_access_error(bool(result['unreadableKeyboards']))
     try:
         with open(status_path()) as stream:
             status = json.load(stream)
@@ -118,10 +179,12 @@ class ShellBridge(object):
 
 
 class DeviceActions(object):
-    def __init__(self, keyboard, settings, bridge):
+    def __init__(self, keyboard, settings, bridge, before_input=None):
         self.keyboard, self.settings, self.bridge = keyboard, settings, bridge
+        self.before_input = before_input or (lambda: None)
 
     def shortcut(self, accelerator):
+        self.before_input()
         from evdev import ecodes as e
         modifiers, key = parse_accelerator(accelerator)
         aliases = {'Control': 'LEFTCTRL', 'Shift': 'LEFTSHIFT', 'Alt': 'LEFTALT',
@@ -147,6 +210,7 @@ class DeviceActions(object):
                 self.keyboard.syn()
 
     def execute(self, action, context):
+        self.before_input()
         # GNOME uses its current keymap and native window APIs. On other desktops
         # the portable fallback offers physical-key shortcuts and launch/commands.
         if (not self.bridge.available and context.get('windowId') is not None and
@@ -183,8 +247,8 @@ class EvdevBackend(object):
         self.evdev = evdev
         class OutputDevice(evdev.UInput):
             # Output devices need /dev/uinput only. python-evdev otherwise waits
-            # for permission to read back the keyboard event node, which we
-            # deliberately never grant. No backend code uses that readback fd.
+            # for permission to read back the generated event node. Output must
+            # never become an input observer or feed its own Ctrl recognizer.
             def _find_device(self, *_args):
                 return None
         self.output_device = OutputDevice
@@ -193,6 +257,12 @@ class EvdevBackend(object):
         self.bridge = ShellBridge()
         self.selector = selectors.DefaultSelector()
         self.devices = {}
+        self.observers = {}
+        self.ctrl_tap = CtrlTapTracker((evdev.ecodes.KEY_LEFTCTRL, evdev.ecodes.KEY_RIGHTCTRL))
+        self._ctrl_enabled = False
+        self._ctrl_epoch = time.time()
+        self._ctrl_settings_signals = [self.settings.connect(key, self._cancel_ctrl)
+            for key in ('enabled', 'paused', 'ctrl-panel-enabled')]
         self.keyboard = None
         self.actions = None
         self.stopping = False
@@ -225,6 +295,39 @@ class EvdevBackend(object):
             if len(candidates) != 1:
                 raise RuntimeError('无法唯一确定本用户的活动图形会话；请从桌面终端启动')
             self.session_path = candidates[0]
+        self._watch_ctrl_session()
+
+    def _watch_ctrl_session(self):
+        from gi.repository import Gio
+        # Polling alone misses a lock/unlock or seat switch completed inside a
+        # refresh period. Observe boundaries for this process's session only.
+        self._session_subscriptions = [self.system_bus.signal_subscribe(
+            'org.freedesktop.login1', 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+            self.session_path, 'org.freedesktop.login1.Session', Gio.DBusSignalFlags.NONE,
+            self._ctrl_session_properties_changed)]
+        for name in ('Lock', 'Unlock'):
+            self._session_subscriptions.append(self.system_bus.signal_subscribe(
+                'org.freedesktop.login1', 'org.freedesktop.login1.Session', name,
+                self.session_path, None, Gio.DBusSignalFlags.NONE, self._cancel_ctrl))
+        self._session_subscriptions.append(self.system_bus.signal_subscribe(
+            'org.freedesktop.login1', 'org.freedesktop.login1.Manager', 'PrepareForSleep',
+            '/org/freedesktop/login1', None, Gio.DBusSignalFlags.NONE, self._cancel_ctrl))
+
+    def _ctrl_session_properties_changed(self, _connection, _sender, _path, _interface,
+                                         _signal, parameters, *_args):
+        try:
+            interface, changed, invalidated = parameters.unpack()
+            relevant = {'Active', 'LockedHint', 'State'}
+            if interface == 'org.freedesktop.login1.Session' and relevant.intersection(
+                    set(changed) | set(invalidated)):
+                self._cancel_ctrl()
+        except (AttributeError, TypeError, ValueError):
+            self._cancel_ctrl()
+
+    def _dispatch_pending(self):
+        from gi.repository import GLib
+        context = GLib.MainContext.default()
+        while context.pending(): context.iteration(False)
 
     def session_active(self):
         from gi.repository import Gio, GLib
@@ -274,9 +377,11 @@ class EvdevBackend(object):
             filt = MouseFilter(virtual.write, self.gesture, self.bridge.begin, self.bridge.motion,
                                (lambda: self.bridge.call('TogglePanel')) if self.bridge.available else None)
             filt.configure(self.settings)
+            self.ctrl_tap.reset_device(path, device.active_keys())
             self.selector.register(device.fd, selectors.EVENT_READ, path)
             self.devices[path] = (device, virtual, filt)
         except Exception:
+            self.ctrl_tap.remove_device(path)
             if virtual: virtual.close()
             device.close()
             raise
@@ -290,11 +395,121 @@ class EvdevBackend(object):
         except OSError: pass
         device.close()
         virtual.close()
+        self.ctrl_tap.remove_device(path)
         self.bridge.call('EndGesture')
+
+    def attach_observer(self, path):
+        device = self.evdev.InputDevice(path)
+        try:
+            if not eligible_observer(device, self.evdev.ecodes):
+                device.close()
+                return
+            # EVIOCGKEY is a snapshot, not a synthetic press. A Ctrl already
+            # held when the observer starts must not fire when it is released.
+            self.ctrl_tap.reset_device(path, device.active_keys())
+            self.selector.register(device.fd, selectors.EVENT_READ, path)
+            self.observers[path] = device
+        except Exception:
+            self.ctrl_tap.remove_device(path)
+            device.close()
+            raise
+
+    def _cancel_ctrl(self, *_args):
+        # The next refresh samples held keys again before recognizing taps.
+        # This also covers an off/on setting change inside one refresh period.
+        self._ctrl_enabled = False
+        self._ctrl_epoch = time.time()
+        self.ctrl_tap.cancel()
+
+    def _resync_ctrl(self):
+        # evdev's default event clock is CLOCK_REALTIME. A fresh epoch excludes
+        # buffered presses from before re-enabling, even if they are already up
+        # in EVIOCGKEY. Mouse events still pass through their ordinary filter.
+        self._ctrl_epoch = time.time()
+        self.ctrl_tap.reset()
+        for path, device in ([(path, item[0]) for path, item in self.devices.items()] +
+                             list(self.observers.items())):
+            try: self.ctrl_tap.reset_device(path, device.active_keys())
+            except OSError:
+                if path in self.observers: self.detach_observer(path)
+                else: self.detach(path)
+
+    def _ctrl_allowed(self, timestamp):
+        return (timestamp >= self._ctrl_epoch and self._ctrl_enabled and self.settings.get('enabled') and
+                not self.settings.get('paused') and self.settings.get('ctrl-panel-enabled'))
+
+    def detach_observer(self, path):
+        device = self.observers.pop(path)
+        self.selector.unregister(device.fd)
+        device.close()
+        self.ctrl_tap.remove_device(path)
+
+    def _observe_ctrl(self, path, event):
+        e = self.evdev.ecodes
+        if event.type == e.EV_SYN and event.code == e.SYN_DROPPED:
+            # Reopen and sample active keys instead of reconstructing lost
+            # transitions. Never promote a release after a lost press to a tap.
+            self.ctrl_tap.cancel()
+            raise RuntimeError('Input observer queue overflow (SYN_DROPPED)')
+        timestamp = event.timestamp()
+        if not self._ctrl_allowed(timestamp):
+            self.ctrl_tap.cancel()
+            return
+        if event.type == e.EV_KEY:
+            if self.ctrl_tap.key(path, event.code, event.value, timestamp):
+                # Session and Shell checks are repeated on release; a lock or
+                # disabled setting must not slip through the refresh interval.
+                active = self.session_active()
+                # A sync GetAll may return the restored session state while
+                # its preceding lock/unlock signals await GLib dispatch.
+                self._dispatch_pending()
+                if active and self._ctrl_allowed(timestamp) and self.bridge.available:
+                    self.bridge.call('TogglePanelFromCtrl')
+        elif event.type == e.EV_REL and event.code in (
+                e.REL_WHEEL, e.REL_HWHEEL, getattr(e, 'REL_WHEEL_HI_RES', 11),
+                getattr(e, 'REL_HWHEEL_HI_RES', 12)) and event.value:
+            self.ctrl_tap.wheel()
+        elif event.type == e.EV_ABS:
+            # Touchpad scrolling is converted to wheel events by the compositor,
+            # beyond evdev. A touch/motion cancels a pending Ctrl tap instead.
+            self.ctrl_tap.cancel()
+
+    def _read_input(self):
+        # A desktop action can briefly delay this loop. Merge queued events
+        # across devices by their kernel timestamps before deciding whether a
+        # Ctrl release was isolated from a different keyboard or mouse.
+        events = []
+        for path, device in ([(path, item[0]) for path, item in self.devices.items()] +
+                             list(self.observers.items())):
+            try:
+                events.extend((event.timestamp(), path, event) for event in device.read())
+            except BlockingIOError:
+                pass
+            except OSError as error:
+                self.last_error = str(error)
+                if path in self.observers: self.detach_observer(path)
+                else: self.detach(path)
+        events.sort(key=lambda item: item[0])
+        # Dispatch state changes queued while select/read was running before
+        # consuming any candidate from that batch of input events.
+        self._dispatch_pending()
+        for _, path, event in events:
+            if path not in self.devices and path not in self.observers:
+                continue
+            try:
+                self._observe_ctrl(path, event)
+                if path in self.devices:
+                    self.devices[path][2].process(event.type, event.code, event.value)
+            except (OSError, RuntimeError) as error:
+                self.last_error = str(error)
+                if path in self.observers: self.detach_observer(path)
+                else: self.detach(path)
 
     def refresh(self):
         active = self.session_active() and self.settings.get('enabled') and not self.settings.get('paused')
-        paths = set(self.evdev.list_devices()) if active else set()
+        # python-evdev's list_devices requires read AND write permission. The
+        # Ctrl observer also works with deliberately read-only keyboard ACLs.
+        paths = {path for path in glob.glob('/dev/input/event*') if os.access(path, os.R_OK)} if active else set()
         selected = os.environ.get('WGESTURES_INPUT_DEVICES')
         if selected:
             paths.intersection_update(selected.split(os.pathsep))
@@ -305,54 +520,84 @@ class EvdevBackend(object):
                 e = self.evdev.ecodes
                 keys = [value for name, value in vars(e).items() if name.startswith('KEY_') and isinstance(value, int) and value < e.BTN_MISC]
                 self.keyboard = self.output_device({e.EV_KEY: sorted(set(keys))}, name=PREFIX + 'keyboard')
-                self.actions = DeviceActions(self.keyboard, self.settings, self.bridge)
+                self.actions = DeviceActions(self.keyboard, self.settings, self.bridge, self.ctrl_tap.cancel)
             self.bridge.refresh()
+            ctrl_enabled = bool(self.settings.get('ctrl-panel-enabled') and self.bridge.available)
+            if ctrl_enabled != self._ctrl_enabled:
+                self._resync_ctrl()
+            self._ctrl_enabled = ctrl_enabled
+            for path in list(self.observers):
+                device = self.observers[path]
+                if path not in paths or not ctrl_enabled:
+                    self.detach_observer(path)
+                elif eligible(device, self.evdev.ecodes):
+                    # A mouse held during startup is initially only observed.
+                    # Once released, retry its ordinary gesture capture rather
+                    # than leaving it permanently in keyboard-observer mode.
+                    try:
+                        if not device.active_keys(): self.detach_observer(path)
+                    except OSError: self.detach_observer(path)
             for path in sorted(paths - set(self.devices)):
+                if path in self.observers: continue
                 try: self.attach(path)
                 except (OSError, RuntimeError) as error:
                     self.last_error = str(error)
                     LOG.warning('Cannot attach %s: %s', path, error)
+            if ctrl_enabled:
+                for path in sorted(paths - set(self.devices) - set(self.observers)):
+                    try: self.attach_observer(path)
+                    except (OSError, RuntimeError) as error:
+                        self.last_error = str(error)
+                        LOG.warning('Cannot observe input %s: %s', path, error)
             for _, _, filt in self.devices.values():
                 filt.on_panel = (lambda: self.bridge.call('TogglePanel')) if self.bridge.available else None
                 filt.configure(self.settings)
-        elif self.keyboard:
-            self.keyboard.close()
-            self.keyboard = self.actions = None
+        else:
+            for path in list(self.observers): self.detach_observer(path)
+            self.ctrl_tap.reset()
+            self._cancel_ctrl()
+            if self.keyboard:
+                self.keyboard.close()
+                self.keyboard = self.actions = None
         with open('/proc/self/stat') as stream:
             start = stream.read().rsplit(')', 1)[1].split()[19]
         state = {'pid': os.getpid(), 'processStart': start, 'active': active,
                  'devices': list(self.devices), 'inputReady': active and bool(self.devices),
                  'shellIntegration': self.bridge.available, 'lastError': self.last_error}
+        controls = any(has_control_key(device, self.evdev.ecodes) for device in
+                       list(self.observers.values()) + [item[0] for item in self.devices.values()])
+        state['ctrlPanelEnabled'] = bool(self.settings.get('ctrl-panel-enabled'))
+        state['ctrlPanelReady'] = self._ctrl_enabled and controls
+        state['ctrlPanelError'] = (None if not state['ctrlPanelEnabled'] or state['ctrlPanelReady']
+            else '当前会话已暂停、停用或未解锁' if not active
+            else 'GNOME 扩展未连接' if not self.bridge.available
+            else _ctrl_access_error())
         os.makedirs(runtime_directory(), mode=0o700, exist_ok=True)
         temporary = status_path() + '.tmp'
         with open(temporary, 'w') as stream: json.dump(state, stream)
         os.replace(temporary, status_path())
 
     def run(self):
-        from gi.repository import GLib
         logging.basicConfig(level=logging.INFO)
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: setattr(self, 'stopping', True))
         next_refresh = 0
         try:
             while not self.stopping:
-                context = GLib.MainContext.default()
-                while context.pending(): context.iteration(False)
+                self._dispatch_pending()
                 if time.monotonic() >= next_refresh:
                     self.refresh()
                     next_refresh = time.monotonic() + 0.5
-                for key, _ in self.selector.select(0.03):
-                    path = key.data
-                    device, _, filt = self.devices[path]
-                    try:
-                        for event in device.read(): filt.process(event.type, event.code, event.value)
-                    except BlockingIOError: pass
-                    except (OSError, RuntimeError) as error:
-                        self.last_error = str(error)
-                        self.detach(path)
+                if self.selector.select(0.03):
+                    self._read_input()
         finally:
             for path in list(self.devices): self.detach(path)
+            for path in list(self.observers): self.detach_observer(path)
             if self.keyboard: self.keyboard.close()
+            for connection in self._ctrl_settings_signals:
+                if connection is not None: self.settings._settings.disconnect(connection)
+            for subscription in self._session_subscriptions:
+                self.system_bus.signal_unsubscribe(subscription)
             self.selector.close()
             try: os.unlink(status_path())
             except OSError: pass

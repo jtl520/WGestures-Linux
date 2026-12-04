@@ -17,6 +17,35 @@ using WindowsInput.Native;
 
 namespace WGestures.Core.Impl.Windows
 {
+    // Records only currently held key codes; never stores text or key history.
+    internal sealed class CtrlTapState
+    {
+        private readonly HashSet<int> _down = new HashSet<int>();
+        private int _candidate;
+        private uint _started;
+        internal void Cancel() { _candidate = 0; }
+        internal void Reset() { Cancel(); _down.Clear(); }
+        internal bool Observe(int key, bool pressed, uint time, bool allowed, bool otherHeld)
+        {
+            bool control = key == 162 || key == 163;
+            if (!allowed) Cancel();
+            if (pressed)
+            {
+                bool repeated = !_down.Add(key);
+                if (!repeated && control && _down.Count == 1 && allowed && !otherHeld)
+                { _candidate = key; _started = time; }
+                else Cancel();
+                return false;
+            }
+            bool matched = _candidate == key && _down.Contains(key);
+            _down.Remove(key);
+            bool fire = matched && allowed && !otherHeld && _down.Count == 0 &&
+                unchecked(time - _started) <= 400;
+            Cancel();
+            return fire;
+        }
+    }
+
     public class Win32MousePathTracker2 : IPathTracker
     {
         private const int SIMULATED_EVENT_TAG = 19900620;
@@ -40,6 +69,78 @@ namespace WGestures.Core.Impl.Windows
                     var close = MiddlePanelCloseRequested;
                     if (close != null) close();
                 }
+            }
+        }
+
+        private volatile bool _ctrlPanelEnabled = true;
+        private readonly CtrlTapState _ctrlTap = new CtrlTapState();
+        private int _ctrlPanelGeneration;
+        private volatile bool _ctrlStopping, _ctrlSessionLocked, _ctrlSessionDisconnected, _ctrlSuspended;
+        public int CtrlPanelGeneration { get { return Volatile.Read(ref _ctrlPanelGeneration); } }
+        public bool CtrlPanelInputActive
+        {
+            get { return _ctrlPanelEnabled && !_isPaused && !_isStopped && !_ctrlStopping &&
+                !_ctrlSessionLocked && !_ctrlSessionDisconnected && !_ctrlSuspended; }
+        }
+        private void InvalidateCtrlPanelRequests(bool resetHeldKeys = false)
+        {
+            // All callers hold _inputStateLock. The generation also invalidates
+            // an already released tap waiting in the UI queue, across off/on.
+            unchecked { _ctrlPanelGeneration++; }
+            if (resetHeldKeys) _ctrlTap.Reset(); else _ctrlTap.Cancel();
+        }
+        public bool CtrlPanelEnabled
+        {
+            get { return _ctrlPanelEnabled; }
+            set { lock (_inputStateLock) { _ctrlPanelEnabled = value; InvalidateCtrlPanelRequests(); } }
+        }
+        public Func<bool> CtrlPanelToggleAllowed { get; set; }
+        public bool KeyboardHookInstalled { get { return _mouseKbdHook.Status.KeyboardInstalled; } }
+        public bool MouseHookInstalled { get { return _mouseKbdHook.Status.MouseInstalled; } }
+        public string InputHookError
+        {
+            get
+            {
+                var status = _mouseKbdHook.Status;
+                return status.MouseError ?? status.KeyboardError;
+            }
+        }
+        public string CtrlPanelNotice
+        {
+            get
+            {
+                if (!_ctrlPanelEnabled) return null;
+                var status = _mouseKbdHook.Status;
+                if (status.KeyboardInstalled) return null;
+                return "Ctrl 入口不可用：" + (status.KeyboardError ??
+                    (status.InitializationCompleted ? "键盘监听已停止，请退出并重新启动 CrossGestures。" :
+                        "键盘监听尚未启动，请稍后重试；若持续不可用，请退出并重新启动 CrossGestures。"));
+            }
+        }
+        public event Action InputHookStatusChanged;
+        private void OnInputHookStatusChanged()
+        {
+            // No pending Ctrl release may cross a failed/reinstalled observer.
+            lock (_inputStateLock) InvalidateCtrlPanelRequests(true);
+            var changed = InputHookStatusChanged;
+            if (changed != null) changed();
+        }
+        public static Dictionary<string, object> ProbeInputHooks()
+        {
+            using (var hooks = new MouseKeyboardHook())
+            {
+                hooks.Install();
+                var completed = hooks.WaitForInitialization(3000);
+                var status = hooks.Status;
+                return new Dictionary<string, object> {
+                    { "initializationCompleted", completed && status.InitializationCompleted },
+                    { "mouseHookInstalled", status.MouseInstalled },
+                    { "keyboardHookInstalled", status.KeyboardInstalled },
+                    { "mouseHookError", status.MouseError },
+                    { "keyboardHookError", status.KeyboardError ?? (completed ? null : "键盘监听初始化超时，请重新启动 CrossGestures。") },
+                    { "inputDelivery", "not-probed" },
+                    { "note", "仅检查当前进程能否注册输入监听；未模拟按键，也不代表运行中的实例已收到物理 Ctrl。" }
+                };
             }
         }
 
@@ -283,6 +384,9 @@ namespace WGestures.Core.Impl.Windows
             // Escape must always be observed so an in-progress gesture can be
             // canceled. Windows-key gesturing itself remains configurable.
             _mouseKbdHook.KeyboardHookEvent += KeyboardHookProc;
+            _mouseKbdHook.StatusChanged += OnInputHookStatusChanged;
+            SystemEvents.SessionSwitch += OnCtrlSessionSwitch;
+            SystemEvents.PowerModeChanged += OnCtrlPowerModeChanged;
 
             _edgeDetector = new EdgeInteractDetector(_mouseKbdHook);
             _edgeDetector.Rub += EdgeDetector_Rub;
@@ -295,6 +399,7 @@ namespace WGestures.Core.Impl.Windows
         public event Action<bool> RequestPauseResume;
         public event Action RequestShowHideTray;
         public event Action<Point> MiddlePanelRequested;
+        public event Action<Point> CtrlPanelRequested;
         public event Action MiddlePanelCloseRequested;
 
         #region IPathTracker Members
@@ -377,8 +482,13 @@ namespace WGestures.Core.Impl.Windows
         /// </summary>
         public void Stop()
         {
-            if (_isStopped) return;
-            Post(WM.STOP);
+            lock (_inputStateLock)
+            {
+                if (_isStopped) return;
+                _ctrlStopping = true;
+                InvalidateCtrlPanelRequests(true);
+                Post(WM.STOP);
+            }
         }
 
         /// <summary>
@@ -395,6 +505,7 @@ namespace WGestures.Core.Impl.Windows
                 {
                     // Stop accepting input immediately. Resuming is deferred
                     // until the parser has canceled the previous gesture.
+                    InvalidateCtrlPanelRequests();
                     if (value) _isPaused = true;
                     Post(WM.PAUSE_RESUME, value ? 1 : 0);
                 }
@@ -431,6 +542,9 @@ namespace WGestures.Core.Impl.Windows
 
         private void HandleMouseHookEvent(MouseKeyboardHook.MouseHookEventArgs e)
         {
+            // Any click/release or wheel cancels a Ctrl-only candidate. This
+            // happens before gesture filtering, including paused/injected input.
+            if (e.Msg != MouseMsg.WM_MOUSEMOVE) _ctrlTap.Cancel();
             //处理 左键 + 中键 用于 暂停继续的情形
             if( HandleSpecialButtonCombination(e) ) return;
             if (_isPaused) return;
@@ -699,6 +813,66 @@ namespace WGestures.Core.Impl.Windows
             }
         }
 
+        private void OnCtrlSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            lock (_inputStateLock)
+            {
+                if (e.Reason == SessionSwitchReason.SessionLock || e.Reason == SessionSwitchReason.SessionLogoff)
+                    _ctrlSessionLocked = true;
+                else if (e.Reason == SessionSwitchReason.SessionUnlock || e.Reason == SessionSwitchReason.SessionLogon)
+                    _ctrlSessionLocked = false;
+                if (e.Reason == SessionSwitchReason.ConsoleDisconnect || e.Reason == SessionSwitchReason.RemoteDisconnect)
+                    _ctrlSessionDisconnected = true;
+                else if (e.Reason == SessionSwitchReason.ConsoleConnect || e.Reason == SessionSwitchReason.RemoteConnect)
+                    _ctrlSessionDisconnected = false;
+                // Key releases can be lost when input moves to a secure or
+                // disconnected desktop. Never carry a candidate across it.
+                InvalidateCtrlPanelRequests(true);
+            }
+        }
+
+        private void OnCtrlPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode != PowerModes.Suspend && e.Mode != PowerModes.Resume) return;
+            lock (_inputStateLock)
+            {
+                _ctrlSuspended = e.Mode == PowerModes.Suspend;
+                InvalidateCtrlPanelRequests(true);
+            }
+        }
+
+        private static bool OtherKeyDown(Keys control)
+        {
+            // The hook runs before async state reflects the current transition.
+            // Skip this Ctrl and its generic alias; include the other Ctrl and
+            // mouse buttons so held input from before hook startup is respected.
+            for (int key = 1; key < 256; key++)
+                if (key != (int)control && key != (int)Keys.ControlKey &&
+                    (Native.GetAsyncKeyState((Keys)key) & 0x8000) != 0)
+                    return true;
+            return false;
+        }
+
+        private void ObserveCtrlTap(MouseKeyboardHook.KeyboardHookEventArgs e)
+        {
+            if ((e.lParam.flags & 0x10) != 0 ||
+                e.lParam.dwExtraInfo.ToUInt64() == (ulong)SIMULATED_EVENT_TAG || _simulatingInput)
+            { _ctrlTap.Cancel(); return; }
+            var key = e.key == Keys.ControlKey
+                ? ((e.lParam.flags & 1) != 0 ? Keys.RControlKey : Keys.LControlKey) : e.key;
+            bool control = key == Keys.LControlKey || key == Keys.RControlKey;
+            var canToggle = CtrlPanelToggleAllowed;
+            bool allowed = CtrlPanelInputActive && !_captured && (canToggle == null || canToggle());
+            bool otherHeld = control && (OtherKeyDown(key) ||
+                (e.Type == KeyboardEventType.KeyDown && (Native.GetAsyncKeyState(key) & 0x8000) != 0));
+            if (_ctrlTap.Observe((int)key, e.Type == KeyboardEventType.KeyDown,
+                e.lParam.time, allowed, otherHeld))
+            {
+                var request = CtrlPanelRequested;
+                if (request != null) request(Cursor.Position);
+            }
+        }
+
         private void KeyboardHookProc(MouseKeyboardHook.KeyboardHookEventArgs e)
         {
             lock (_inputStateLock) HandleKeyboardHookEvent(e);
@@ -706,6 +880,7 @@ namespace WGestures.Core.Impl.Windows
 
         private void HandleKeyboardHookEvent(MouseKeyboardHook.KeyboardHookEventArgs e)
         {
+            ObserveCtrlTap(e);
             if (e.lParam.dwExtraInfo.ToUInt64() == (ulong)SIMULATED_EVENT_TAG) return;
             // Pair an already consumed physical press even across pause changes.
             // Tagged synthetic keys must not clear the physical-key state.
@@ -1303,6 +1478,7 @@ namespace WGestures.Core.Impl.Windows
         {
             lock (_inputStateLock)
             {
+                InvalidateCtrlPanelRequests();
                 _isPaused = pause;
                 if (pause)
                 {
@@ -1325,6 +1501,7 @@ namespace WGestures.Core.Impl.Windows
             Debug.WriteLine("Stopping");
             _mouseKbdHook.Uninstall();
             _isPaused = false;
+            lock (_inputStateLock) { _ctrlStopping = true; InvalidateCtrlPanelRequests(true); }
             _isStopped = true;
         }
         #endregion
@@ -1403,6 +1580,9 @@ namespace WGestures.Core.Impl.Windows
 
             if (disposing)
             {
+                SystemEvents.SessionSwitch -= OnCtrlSessionSwitch;
+                SystemEvents.PowerModeChanged -= OnCtrlPowerModeChanged;
+                lock (_inputStateLock) { _ctrlStopping = true; InvalidateCtrlPanelRequests(true); }
                 if(_edgeDetector != null)
                 {
                     _edgeDetector.Dispose();

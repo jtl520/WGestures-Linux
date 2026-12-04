@@ -1,12 +1,13 @@
 from __future__ import print_function, unicode_literals
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 import time
 
-from .diagnostics import collect_diagnostics, diagnostics_json, format_diagnostics
+from .diagnostics import collect_diagnostics, diagnostics_json, format_diagnostics, x11_daemon_status
 from .settings import Settings
 
 
@@ -90,12 +91,28 @@ def _set_enabled(value, diagnostics):
         with open(os.devnull, "rb") as source, open(os.path.join(runtime_directory(), "backend.log"), "ab") as log:
             subprocess.Popen([sys.executable, main_path, "--daemon"], stdin=source,
                              stdout=log, stderr=log, close_fds=True, start_new_session=True)
-    if value and diagnostics["backend"] == "evdev":
-        from .evdev_backend import probe_evdev
+    if value and diagnostics["backend"] == "x11":
+        expected = "paused" if settings.get("paused") else "active"
         for _ in range(30):
-            status = probe_evdev().get("daemon")
+            status = x11_daemon_status() or {}
+            if status.get("triggerGrabStatus") == expected:
+                return 0
+            if status.get("triggerGrabStatus") == "error":
+                print(status.get("message") or "无法抓取 X11 手势按钮。", file=sys.stderr)
+                return 3
+            time.sleep(0.1)
+        print("X11 手势后端未就绪，请检查运行目录中的 backend.log。", file=sys.stderr)
+        return 3
+    if value and diagnostics["backend"] == "evdev":
+        from .evdev_backend import ctrl_panel_notice, probe_evdev
+        for _ in range(30):
+            probe = probe_evdev()
+            status = probe.get("daemon")
             if status:
                 if status.get("inputReady"):
+                    notice = ctrl_panel_notice(probe, settings.get('ctrl-panel-enabled'))
+                    if notice:
+                        print(notice, file=sys.stderr)
                     return 0
                 if settings.get("paused"):
                     return 0
@@ -165,8 +182,9 @@ def build_parser():
     group.add_argument("--diagnose", action="store_true", help="运行环境诊断")
     group.add_argument("--panel-edit", type=int, metavar="INDEX", help=argparse.SUPPRESS)
     group.add_argument("--panel-fetch-icon", metavar="URL", help=argparse.SUPPRESS)
+    group.add_argument("--run-panel-command", metavar="JSON", help=argparse.SUPPRESS)
     parser.add_argument(
-        "--panel-type", choices=("application", "file", "folder", "url"),
+        "--panel-type", choices=("application", "file", "folder", "url", "command"),
         help=argparse.SUPPRESS)
     parser.add_argument("--panel-page", metavar="PAGE_ID", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="诊断输出 JSON")
@@ -178,11 +196,19 @@ def main(argv=None):
     opens_settings = args.settings or not any((
         args.daemon, args.enable, args.disable, args.pause, args.resume,
         args.status, args.diagnose, args.panel_edit is not None,
-        args.panel_fetch_icon is not None))
+        args.panel_fetch_icon is not None, args.run_panel_command is not None))
     if opens_settings:
         _detach_background_gui_stdio()
     if args.daemon:
         return _daemon()
+    if args.run_panel_command is not None:
+        try:
+            from .panel_command import launch_panel_command
+            launch_panel_command(json.loads(args.run_panel_command))
+            return 0
+        except (ValueError, OSError) as error:
+            print("无法运行面板命令：{0}".format(error), file=sys.stderr)
+            return 4
     if args.panel_edit is not None:
         try:
             from .panel_ui import edit_panel_slot
@@ -224,6 +250,12 @@ def main(argv=None):
             str(settings.get("enabled")).lower(),
             str(settings.get("paused")).lower(), diagnostics["backend"],
             grab_status, str(diagnostics.get("ready", False)).lower()))
+        if diagnostics['backend'] == 'evdev':
+            ctrl = diagnostics.get('evdev', {})
+            notice = ctrl.get('ctrlPanelNotice')
+            ctrl_status = ('已关闭' if not settings.get('ctrl-panel-enabled') else
+                           notice or ('可用' if device_status.get('ctrlPanelReady') else '未就绪'))
+            print('单击 Ctrl 面板: ' + ctrl_status)
         return 0 if settings.available else 4
     if args.diagnose:
         print(diagnostics_json(diagnostics) if args.json else format_diagnostics(diagnostics))

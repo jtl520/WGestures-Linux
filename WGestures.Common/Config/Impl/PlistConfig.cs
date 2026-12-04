@@ -23,6 +23,11 @@ namespace WGestures.Common.Config.Impl
         /// </summary>
         public PlistConfig(){}
 
+        public void ReplaceWith(PlistConfig source)
+        {
+            Dict = new Dictionary<string, object>(source.Dict);
+        }
+
         /// <summary>
         /// 创建并指定要加载或保存的plist文件位置
         /// </summary>

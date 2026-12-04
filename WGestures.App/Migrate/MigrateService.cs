@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using NativeMultiFileArchiveLib;
+using WGestures.App.QuickPanel;
 using WGestures.Common.Config;
 using WGestures.Common.Config.Impl;
 using WGestures.Core;
@@ -103,7 +104,7 @@ namespace WGestures.App.Migrate
                 PortableConfigReport report;
                 return PortableConfigService.Import(from, out report);
             }
-            if (from.EndsWith(".wgb") || from.EndsWith(".WGB"))
+            if (from.EndsWith(".wgb", StringComparison.OrdinalIgnoreCase))
             {
                 return ImportWgb(from);
             }
@@ -161,15 +162,12 @@ namespace WGestures.App.Migrate
             var config = null as PlistConfig;
             var gestures = null as JsonGestureIntentStore;
 
-            var cofnigFileName = Path.GetFileName(AppSettings.ConfigFilePath);
-            var gesturesFileName = Path.GetFileName(AppSettings.GesturesFilePath);
+            var configFileName = Path.GetFileName(AppSettings.ConfigFilePath);
+            var panelFileName = Path.GetFileName(AppSettings.PanelConfigFilePath);
+            PanelConfig panel = null;
 
             var arcFile = new StreamingArchiveFile(wgbFilePath);
             var files = arcFile.FileIndex.IndexedFileNames.ToArray();
-
-            /*var fileShortNames = (from f in files select Path.GetFileName(f)).ToArray();
-            if (!fileShortNames.Contains(cofnigFileName) || !fileShortNames.Contains(gesturesFileName))
-                throw new MigrateException("文件内容不正确（未找到需要的部分）: " + wgbFilePath);*/
 
             try
             {
@@ -184,7 +182,12 @@ namespace WGestures.App.Migrate
                     //file.SaveAs("text.txt");
 
                     //config file
-                    if (Path.GetFileName(fileName) == cofnigFileName)
+                    if (String.Equals(Path.GetFileName(fileName), panelFileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (panel != null) throw new InvalidDataException("备份中有重复的快捷面板。");
+                        panel = PanelStore.ParseBackup(file.FileData);
+                    }
+                    else if (Path.GetFileName(fileName) == configFileName)
                     {
                         config = new PlistConfig(file.GetStream(), closeStream: true);
 
@@ -214,23 +217,29 @@ namespace WGestures.App.Migrate
 
             if(config == null || gestures == null) throw new MigrateException("文件内容错误");
 
-            return new ConfigAndGestures(config, gestures);
+            return new ConfigAndGestures(config, gestures, panel: panel);
             
 
         }
 
         public static void ExportTo(string filePath)
         {
-            //如果已经存在，则先删掉。否则Archive会添加文件进去
-            if (File.Exists(filePath))
+            var temporary = filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                File.Delete(filePath);
+                var store = new PanelStore();
+                var bytes = store.ReadForFullBackup();
+                var archive = new StreamingArchiveFile(temporary);
+                archive.AddFiles(new List<ArchiveFile> {
+                    new ArchiveFile(AppSettings.ConfigFilePath),
+                    new ArchiveFile(AppSettings.GesturesFilePath),
+                    new ArchiveFile { Name = Path.GetFileName(store.Path), Path = "", FileData = bytes,
+                                      OriginalFileLength = bytes.Length }
+                });
+                if (File.Exists(filePath)) File.Replace(temporary, filePath, null);
+                else File.Move(temporary, filePath);
             }
-
-            var arcFile = new StreamingArchiveFile(filePath);
-            arcFile.AddFile(new ArchiveFile(AppSettings.ConfigFilePath));
-            arcFile.AddFile(new ArchiveFile(AppSettings.GesturesFilePath));
-
+            finally { File.Delete(temporary); }
         }
 
         public static PortableConfigReport ExportPortableTo(string filePath, AbstractApp sourceApp)

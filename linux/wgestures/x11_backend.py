@@ -22,6 +22,7 @@ from .shortcut import action_display_name
 from .storage import ConfigStore, runtime_directory, runtime_status_path
 from .tray import X11TrayIcon
 from .x11_actions import X11ActionExecutor
+from .x11_ctrl import X11CtrlObserver
 from .x11_overlay import GestureOverlay
 from .panel_ui import QuickPanel, prewarm_application_records_async
 
@@ -95,6 +96,12 @@ class X11Backend(object):
         self._config_monitor = None
         self._dbus_subscriptions = []
         self._cleaned = False
+        self._ctrl_observer = None
+        self._ctrl_observer_error = None
+        self._ctrl_panel_source = None
+        self._ctrl_panel_count = 0
+        self._session_locked = False
+        self._session_sleeping = False
         self._last_motion_time = None
         self._motion_latencies = []
         self._frame_latencies = []
@@ -115,10 +122,12 @@ class X11Backend(object):
         for key in (
                 "enabled", "paused", "trigger-buttons", "direction-mode",
                 "start-threshold", "segment-threshold", "config-revision",
-                "middle-panel-enabled"):
+                "middle-panel-enabled", "ctrl-panel-enabled"):
             self.settings.connect(key, self._settings_changed)
 
     def _settings_changed(self):
+        if self._ctrl_observer:
+            self._ctrl_observer.synchronize()
         if getattr(self, "_restore_grabs_source", None):
             GLib.source_remove(self._restore_grabs_source)
             self._restore_grabs_source = None
@@ -161,6 +170,12 @@ class X11Backend(object):
                 None, interface, "ActiveChanged", None, None,
                 Gio.DBusSignalFlags.NONE, self._screen_saver_changed)
             self._dbus_subscriptions.append((session_bus, subscription))
+            try:
+                reply = session_bus.call_sync(interface, "/" + interface.replace(".", "/"),
+                    interface, "GetActive", None, None, Gio.DBusCallFlags.NO_AUTO_START, 200, None)
+                self._session_locked = self._session_locked or bool(reply.unpack()[0])
+            except GLib.Error:
+                pass
         try:
             system_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
             subscription = system_bus.signal_subscribe(
@@ -177,9 +192,13 @@ class X11Backend(object):
             active = bool(parameters.unpack()[0])
         except (IndexError, TypeError):
             active = True
+        self._session_locked = active
+        observer = getattr(self, "_ctrl_observer", None)
+        if observer:
+            observer.synchronize()
         if active:
             self.panel.close_panel()
-            self.cancel("会话已锁定")
+        self.cancel("会话已锁定" if active else "会话已解锁")
 
     def _prepare_for_sleep(self, _connection, _sender, _path, _interface,
                            _signal, parameters, _data=None):
@@ -187,9 +206,13 @@ class X11Backend(object):
             sleeping = bool(parameters.unpack()[0])
         except (IndexError, TypeError):
             sleeping = True
+        self._session_sleeping = sleeping
+        observer = getattr(self, "_ctrl_observer", None)
+        if observer:
+            observer.synchronize()
         if sleeping:
             self.panel.close_panel()
-            self.cancel("系统准备休眠")
+        self.cancel("系统准备休眠" if sleeping else "系统已恢复")
 
     def _cancel_for_monitor_change(self):
         self.panel.close_panel()
@@ -290,6 +313,12 @@ class X11Backend(object):
     def run(self):
         try:
             self._grab_configured()
+            try:
+                self._ctrl_observer = X11CtrlObserver(
+                    self.display, self._ctrl_panel_allowed, self._queue_ctrl_panel)
+            except Exception as observer_error:
+                self._ctrl_observer_error = str(observer_error)
+                LOG.warning("Ctrl 面板入口不可用：%s", observer_error)
             self._write_status(self._current_status())
             self._io_watch = GLib.io_add_watch(
                 self.display.fileno(),
@@ -339,6 +368,9 @@ class X11Backend(object):
         return GLib.SOURCE_REMOVE
 
     def _handle_event(self, event):
+        observer = getattr(self, "_ctrl_observer", None)
+        if observer is not None and observer.handle(event):
+            return
         if event.type == X.ButtonPress:
             self._button_press(event)
         elif event.type == X.ButtonRelease:
@@ -558,6 +590,14 @@ class X11Backend(object):
         return GLib.SOURCE_REMOVE
 
     def cancel(self, message=None):
+        observer = getattr(self, "_ctrl_observer", None)
+        if observer is not None:
+            observer.cancel()
+        pending = getattr(self, "_ctrl_panel_source", None)
+        if pending:
+            GLib.source_remove(pending)
+            self._ctrl_panel_source = None
+        self._ctrl_panel_count = 0
         self._panel_candidate = None
         had_active = self.session.cancel()
         if had_active:
@@ -584,6 +624,29 @@ class X11Backend(object):
         # the current pointer. This remains available even if the middle
         # button is unavailable or the gesture engine is paused.
         GLib.idle_add(self._show_panel_from_tray_idle)
+
+    def _ctrl_panel_allowed(self):
+        return (not self._cleaned and self.settings.get("enabled") and
+                not self.settings.get("paused") and self.settings.get("ctrl-panel-enabled") and
+                not self._session_locked and not self._session_sleeping and
+                self.session.active is None and not self.panel.editing and not self.panel._dragging)
+
+    def _queue_ctrl_panel(self):
+        self._ctrl_panel_count += 1
+        if self._ctrl_panel_source is None:
+            # Let the physical Ctrl release reach its current application
+            # before showing a new keyboard-focusable panel.
+            self._ctrl_panel_source = GLib.idle_add(self._show_panel_from_ctrl_idle)
+
+    def _show_panel_from_ctrl_idle(self):
+        self._ctrl_panel_source = None
+        count, self._ctrl_panel_count = self._ctrl_panel_count, 0
+        if count % 2 and self._ctrl_panel_allowed():
+            if self.panel.get_visible():
+                self.panel.close_panel()
+            else:
+                self._show_panel_from_tray_idle()
+        return GLib.SOURCE_REMOVE
 
     def _show_panel_from_tray_idle(self):
         if self._cleaned:
@@ -719,6 +782,9 @@ class X11Backend(object):
         self._cleaned = True
         try:
             self.cancel("后端退出")
+            if self._ctrl_observer is not None:
+                self._ctrl_observer.close()
+                self._ctrl_observer = None
             self._ungrab_all()
             if self._io_watch:
                 GLib.source_remove(self._io_watch)
@@ -762,6 +828,8 @@ class X11Backend(object):
                 "buttons": list(self.settings.get("trigger-buttons")),
                 "grabCount": len(self._grabbed),
                 "xtest": True,
+                "ctrlPanelAvailable": self._ctrl_observer is not None,
+                "ctrlPanelError": self._ctrl_observer_error,
                 "overlayComposited": bool(self.overlay.composited),
                 "message": message,
             }

@@ -1,12 +1,16 @@
 from __future__ import unicode_literals
 
 import io
+import copy
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import re
 import shlex
 import shutil
 import tempfile
+import threading
 import uuid
 
 try:
@@ -22,7 +26,18 @@ from .storage import config_directory, preserve_invalid_config
 
 PANEL_SCHEMA_VERSION = 2
 PANEL_SLOT_COUNT = 16
-PANEL_ITEM_TYPES = ("application", "file", "folder", "url")
+PANEL_ITEM_TYPES = ("application", "file", "folder", "url", "command")
+
+
+def panel_page_numbers(current, count):
+    """Five one-based page tokens at most; None marks omitted pages."""
+    if count <= 5:
+        return list(range(1, count + 1))
+    if current <= 3:
+        return [1, 2, 3, None, count]
+    if current >= count - 2:
+        return [1, None, count - 2, count - 1, count]
+    return [1, None, current, None, count]
 
 
 def visible_panel_rows(slots, expanded=False):
@@ -85,6 +100,71 @@ def remove_panel_page(config, page_id):
     return page
 
 
+def capture_panel_item(config, page_id, index):
+    if type(index) is not int or not 0 <= index < PANEL_SLOT_COUNT:
+        raise ValueError("面板格子索引必须在 0 到 15 之间。")
+    page = panel_page(config, page_id)
+    return {"pageId": page["id"], "index": index,
+            "item": copy.deepcopy(page["slots"][index])}
+
+
+def ensure_panel_item(config, snapshot):
+    current = capture_panel_item(config, snapshot["pageId"], snapshot["index"])
+    if current["item"] != snapshot["item"]:
+        raise ValueError("格子已被修改，请重新选择后操作。")
+    return current["item"]
+
+
+def replace_panel_item(config, snapshot, item):
+    current = ensure_panel_item(config, snapshot)
+    if current == item:
+        return False
+    panel_slots(config, snapshot["pageId"])[snapshot["index"]] = copy.deepcopy(item)
+    return True
+
+
+def transfer_panel_item(config, source, target_page_id, target_index, mode,
+                        expected_target, replace=False):
+    """Apply one validated move/swap or clipboard operation to a fresh config.
+
+    Copies use an immutable snapshot. Cuts/moves require the source to still
+    exist unchanged. No source is cleared until all validations have passed.
+    """
+    if mode not in ("move", "copy", "cut"):
+        raise ValueError("未知的格子操作。")
+    if expected_target["pageId"] != target_page_id or expected_target["index"] != target_index:
+        raise ValueError("粘贴目标已变化，请重新选择。")
+    target_item = ensure_panel_item(config, expected_target)
+    if not isinstance(source.get("item"), dict):
+        raise ValueError("空格子不能复制或移动。")
+    if mode != "copy":
+        ensure_panel_item(config, source)
+        if source["pageId"] == target_page_id and source["index"] == target_index:
+            return False
+    if mode != "move" and target_item is not None and not replace:
+        raise ValueError("目标格子已有快捷项，请确认替换。")
+    moved = copy.deepcopy(source["item"])
+    target_slots = panel_slots(config, target_page_id)
+    reserved = {item["id"] for index, item in enumerate(target_slots)
+                if item is not None and index != target_index and
+                not (mode != "copy" and source["pageId"] == target_page_id and
+                     index == source["index"])}
+    if mode == "copy" or not moved.get("id") or moved["id"] in reserved:
+        moved["id"] = "item-" + uuid.uuid4().hex
+    swapped = copy.deepcopy(target_item) if mode == "move" else None
+    if mode != "copy":
+        source_slots = panel_slots(config, source["pageId"])
+        if swapped is not None:
+            source_ids = {item["id"] for index, item in enumerate(source_slots)
+                          if item is not None and index != source["index"] and
+                          not (source["pageId"] == target_page_id and index == target_index)}
+            if not swapped.get("id") or swapped["id"] in source_ids:
+                swapped["id"] = "item-" + uuid.uuid4().hex
+        source_slots[source["index"]] = swapped
+    target_slots[target_index] = moved
+    return True
+
+
 def _unique_panel_id(value, base, seen, reserved):
     if value and value not in seen:
         result = value
@@ -111,6 +191,8 @@ def _valid_target(item_type, target):
     if item_type == "url":
         parsed = urlparse(target)
         return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+    if item_type == "command":
+        return bool(target.strip()) and '\0' not in target
     return False
 
 
@@ -162,11 +244,22 @@ def _normalize_panel_slots(raw_slots):
             slots.append(None)
             continue
         item_type = str(item.get("type") or "").strip()
-        target = str(item.get("target") or "").strip()
+        target = str(item.get("target") or "")
+        if item_type != "command":
+            target = target.strip()
         if item_type not in PANEL_ITEM_TYPES or not _valid_target(item_type, target):
             warnings.append("已忽略第 {0} 个目标无效的面板格子".format(index + 1))
             slots.append(None)
             continue
+        if item_type == "command":
+            # Dropping an invalid file/cwd would change what the command does.
+            paths = (item.get("commandFile"), item.get("workingDirectory"))
+            if (not isinstance(item.get("target"), str) or any(value and
+                    (not isinstance(value, str) or not os.path.isabs(value) or '\0' in value)
+                    for value in paths)):
+                warnings.append("已忽略第 {0} 个命令或文件配置无效的面板格子".format(index + 1))
+                slots.append(None)
+                continue
         item_id = _unique_panel_id(str(item.get("id") or "").strip(),
                                    "slot-{0}".format(index + 1), seen_ids, reserved_ids)
         label = str(item.get("label") or "").strip()
@@ -178,6 +271,8 @@ def _normalize_panel_slots(raw_slots):
         }
         for key in ("description", "arguments", "workingDirectory", "browser"):
             value = str(item.get(key) or "").strip()
+            if item_type == "command" and key == "workingDirectory":
+                value = item.get(key) or ""
             if value:
                 normalized_item[key] = value
         working_directory = normalized_item.get("workingDirectory")
@@ -192,6 +287,11 @@ def _normalize_panel_slots(raw_slots):
             normalized_item["runAsAdministrator"] = True
         if bool(item.get("activateIfRunning")):
             normalized_item["activateIfRunning"] = True
+        if item_type == "command":
+            if item.get("commandFile"):
+                normalized_item["commandFile"] = item["commandFile"]
+            normalized_item["keepTerminalOpen"] = (item["keepTerminalOpen"]
+                if type(item.get("keepTerminalOpen")) is bool else True)
         slots.append(normalized_item)
     if len(raw_slots) != PANEL_SLOT_COUNT:
         warnings.append("面板格子数量已调整为 16 个")
@@ -199,6 +299,8 @@ def _normalize_panel_slots(raw_slots):
 
 
 def default_panel_label(item_type, target):
+    if item_type == "command":
+        return "运行命令"
     if item_type == "url":
         return urlparse(target).netloc or target
     if item_type == "application":
@@ -311,8 +413,35 @@ def panel_item_from_drop_uri(uri, desktop_lookup=None):
 
 class PanelStore(object):
     def __init__(self, path=None):
-        self.path = path or panel_config_path()
+        self.path = os.path.abspath(path or panel_config_path())
         self.directory = os.path.dirname(self.path)
+        self._mutex = threading.RLock()
+        self._lock_depth = 0
+
+    @contextmanager
+    def _locked(self):
+        # The GNOME Shell store uses flock(1) on this same persistent inode.
+        # Never unlink the lock file: a replaced inode would allow two owners.
+        if not self._mutex.acquire(False):
+            raise ValueError("面板配置正在被修改，请稍后重试。")
+        descriptor = None
+        try:
+            if self._lock_depth == 0:
+                os.makedirs(self.directory, mode=0o700, exist_ok=True)
+                descriptor = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise ValueError("面板配置正在被修改，请稍后重试。")
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            self._mutex.release()
 
     @staticmethod
     def _read(path):
@@ -320,6 +449,10 @@ class PanelStore(object):
             return json.load(stream)
 
     def load(self):
+        with self._locked():
+            return self._load_unlocked()
+
+    def _load_unlocked(self):
         if not os.path.isdir(self.directory):
             os.makedirs(self.directory, 0o700)
         if not os.path.exists(self.path):
@@ -356,6 +489,22 @@ class PanelStore(object):
                     "source": "defaults-recovery"}
 
     def save(self, config, create_backup=True):
+        with self._locked():
+            return self._save_unlocked(config, create_backup)
+
+    def update(self, mutator):
+        """Read, validate and write under one cross-process lock.
+
+        A callback returning False represents a cancelled/no-op operation and
+        leaves both the primary file and its backup untouched.
+        """
+        with self._locked():
+            config = self._load_unlocked()["config"]
+            if mutator(config) is False:
+                return config
+            return self._save_unlocked(config)
+
+    def _save_unlocked(self, config, create_backup=True):
         normalized = normalize_panel(config)["config"]
         if not os.path.isdir(self.directory):
             os.makedirs(self.directory, 0o700)

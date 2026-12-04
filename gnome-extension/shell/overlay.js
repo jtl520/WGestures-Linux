@@ -109,7 +109,7 @@ export class GestureOverlay {
     }
 
     _repaint() {
-        if (this._points.length < 2)
+        if (this._points.length < 2 || !this._settings.get_boolean('show-path'))
             return;
         const cr = this._area.get_context();
         const color = parseColor(this._settings.get_string(

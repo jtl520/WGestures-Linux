@@ -1,6 +1,8 @@
 from __future__ import unicode_literals
 
 import os
+import copy
+import json
 import shutil
 import sys
 import tempfile
@@ -394,7 +396,12 @@ class PanelLaunchTests(unittest.TestCase):
             second_id = panel_page(panel.config)["id"]
             self.assertNotEqual(first_id, second_id)
             self.assertEqual(panel_slots(panel.config), [None] * 16)
-            self.assertEqual(panel._page_label.get_text(), "2 / 2")
+            self.assertEqual([button.get_label() for button in panel._page_numbers], ["1", "2"])
+            self.assertTrue(panel._page_numbers[1].get_style_context().has_class("current-page"))
+            panel._page_numbers[0].clicked()
+            self.assertEqual(panel_page(panel.config)["id"], first_id)
+            panel._page_numbers[1].clicked()
+            self.assertEqual(panel_page(panel.config)["id"], second_id)
             self.assertFalse(panel._expanded)
             self.assertEqual(len(panel._grid.get_children()), 4)
             panel._change_page(1)  # Last page does not wrap.
@@ -508,6 +515,170 @@ class PanelLaunchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 panel_ui.edit_panel_slot(0, page_id=first_id)
         self.assertEqual(panel_slots(store.load()["config"], second_id)[3]["id"], "other")
+
+    def _transfer_panel(self):
+        from gi.repository import Gdk
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no display available for panel transfers")
+        panel = QuickPanel()
+        panel.store = PanelStore(os.path.join(self.directory, "transfers.json"))
+        config = panel.store.load()["config"]
+        first = panel_page(config)["id"]
+        item = {"id": "full-item", "type": "application", "label": "完整快捷项",
+                "target": "/usr/bin/true", "arguments": '--name "中文 名称"',
+                "workingDirectory": self.directory, "description": "完整描述",
+                "runAsAdministrator": True, "activateIfRunning": True}
+        panel_slots(config)[0] = item
+        second = add_panel_page(config)["id"]
+        select_panel_page(config, first)
+        panel.store.save(config)
+        panel.show_at(400, 300)
+        self.addCleanup(panel.destroy)
+        return panel, first, second, item
+
+    def test_private_clipboard_copies_complete_items_and_cuts_only_after_save(self):
+        panel, first, second, item = self._transfer_panel()
+        panel._copy_slot(0, first)
+        panel._change_page(1)
+        panel.close_panel()
+        panel.show_at(400, 300)
+        self.assertTrue(panel._paste_slot(2, second))
+        saved = panel.store.load()["config"]
+        copied = panel_slots(saved, second)[2]
+        self.assertNotEqual(copied["id"], item["id"])
+        self.assertEqual(dict(copied, id=item["id"]), item)
+        self.assertEqual(panel_slots(saved, first)[0], item)
+        self.assertTrue(panel._paste_slot(3, second))
+        self.assertNotEqual(panel_slots(panel.store.load()["config"], second)[3]["id"], copied["id"])
+        panel._change_page(-1)
+        panel._copy_slot(0, first, cut=True)
+        self.assertAlmostEqual(panel._grid.get_child_at(0, 0).get_opacity(), .45, places=2)
+        panel._change_page(1)
+        before = Path(panel.store.path).read_bytes()
+        with mock.patch.object(panel.store, "update", side_effect=OSError("disk failure")), \
+                mock.patch.object(panel, "_error"):
+            self.assertFalse(panel._paste_slot(0, second))
+        self.assertIsNotNone(panel._clipboard)
+        self.assertEqual(Path(panel.store.path).read_bytes(), before)
+        self.assertTrue(panel._paste_slot(0, second))
+        saved = panel.store.load()["config"]
+        self.assertIsNone(panel_slots(saved, first)[0])
+        self.assertEqual(panel_slots(saved, second)[0], item)
+        self.assertIsNone(panel._clipboard)
+
+    def test_paste_confirmation_checks_target_again_and_keeps_cut_on_cancel_or_conflict(self):
+        from gi.repository import Gtk
+        panel, first, second, item = self._transfer_panel()
+        panel._copy_slot(0, first, cut=True)
+        panel._change_page(1)
+        other = {"id": "target", "type": "url", "label": "目标", "target": "https://example.com"}
+        config = panel.store.load()["config"]
+        panel_slots(config, second)[0] = other
+        panel.store.save(config)
+        panel._refresh_saved_panel(config)
+        before = Path(panel.store.path).read_bytes()
+        with mock.patch.object(Gtk.Dialog, "run", return_value=Gtk.ResponseType.CANCEL):
+            self.assertFalse(panel._paste_slot(0, second))
+        self.assertEqual(Path(panel.store.path).read_bytes(), before)
+        self.assertIsNotNone(panel._clipboard)
+
+        def change_target(_dialog):
+            changed = panel.store.load()["config"]
+            panel_slots(changed, second)[0]["label"] = "另一个编辑器的新内容"
+            panel.store.save(changed)
+            return Gtk.ResponseType.OK
+
+        with mock.patch.object(Gtk.Dialog, "run", change_target), mock.patch.object(panel, "_error") as error:
+            self.assertFalse(panel._paste_slot(0, second))
+            error.assert_called_once()
+        saved = panel.store.load()["config"]
+        self.assertEqual(panel_slots(saved, first)[0], item)
+        self.assertEqual(panel_slots(saved, second)[0]["label"], "另一个编辑器的新内容")
+        self.assertIsNotNone(panel._clipboard)
+        panel._refresh_saved_panel(saved)
+        with mock.patch.object(Gtk.Dialog, "run", return_value=Gtk.ResponseType.OK):
+            self.assertTrue(panel._paste_slot(0, second))
+        self.assertIsNone(panel._clipboard)
+
+    def test_internal_drag_token_swap_and_click_suppression(self):
+        from gi.repository import Gtk
+        panel, first, _second, item = self._transfer_panel()
+        config = panel.store.load()["config"]
+        target_item = {"id": "swap", "type": "url", "label": "交换目标", "target": "https://example.com"}
+        panel_slots(config)[1] = target_item
+        panel.store.save(config)
+        panel._refresh_saved_panel(config)
+        source = panel._grid.get_child_at(0, 0)
+        target = panel._grid.get_child_at(1, 0)._panel_snapshot
+        grid = panel._grid
+        panel._drag_begin(source, object())
+        before = Path(panel.store.path).read_bytes()
+        self.assertFalse(panel._apply_internal_drop(b'{"instance":"wrong","drag":"wrong"}', target))
+        self.assertEqual(Path(panel.store.path).read_bytes(), before)
+        panel.close_panel()
+        panel._change_page(1)
+        panel._toggle_expanded(None)
+        panel._rebuild_tiles()
+        self.assertTrue(panel.get_visible())
+        self.assertIs(panel._grid, grid)
+        self.assertEqual(panel_page(panel.config)["id"], first)
+        payload = json.dumps({"instance": panel._instance_token, "drag": panel._drag_token}).encode()
+        self.assertTrue(panel._apply_internal_drop(payload, target))
+        saved = panel.store.load()["config"]
+        self.assertEqual(panel_slots(saved)[0], target_item)
+        self.assertEqual(panel_slots(saved)[1], item)
+        self.assertIs(panel._grid, grid)
+        with mock.patch.object(panel_ui, "launch_panel_item") as launch:
+            panel._execute(source, item)
+            panel._drag_end(source, None)
+            panel._execute(source, item)
+            while Gtk.events_pending(): Gtk.main_iteration()
+            launch.assert_not_called()
+        self.assertFalse(panel._dragging)
+        self.assertFalse(panel._apply_internal_drop(payload, target))
+        self.assertTrue(panel.get_visible())
+
+    def test_shortcuts_use_only_the_selected_current_page_tile(self):
+        from gi.repository import Gdk
+        panel, first, second, _item = self._transfer_panel()
+        key = lambda value: type("Key", (), {"keyval": value, "state": Gdk.ModifierType.CONTROL_MASK})()
+        panel._selected_slot = None
+        self.assertFalse(panel._key_press(None, key(Gdk.KEY_c)))
+        self.assertIsNone(panel._clipboard)
+        panel._selected_slot = (first, 0)
+        self.assertTrue(panel._key_press(None, key(Gdk.KEY_c)))
+        panel._change_page(1)
+        self.assertFalse(panel._key_press(None, key(Gdk.KEY_v)))
+        panel._selected_slot = (second, 1)
+        self.assertTrue(panel._key_press(None, key(Gdk.KEY_v)))
+        self.assertIsNotNone(panel_slots(panel.store.load()["config"], second)[1])
+
+    def test_standalone_editor_rejects_concurrent_source_change(self):
+        from gi.repository import Gtk
+        store = PanelStore(os.path.join(self.directory, "editor-conflict.json"))
+        config = store.load()["config"]
+        page_id = panel_page(config)["id"]
+        original = {"id": "edited", "type": "url", "label": "原内容", "target": "https://example.com"}
+        panel_slots(config)[0] = original
+        store.save(config)
+        responses = [Gtk.ResponseType.OK, Gtk.ResponseType.CANCEL]
+
+        def respond():
+            if len(responses) == 2:
+                latest = store.load()["config"]
+                panel_slots(latest)[0]["label"] = "其他窗口已保存"
+                store.save(latest)
+            return responses.pop(0)
+
+        dialog = mock.Mock()
+        dialog.run.side_effect = respond
+        dialog.result_item.return_value = dict(original, label="过时的编辑")
+        with mock.patch.object(panel_ui, "PanelStore", return_value=store), \
+                mock.patch.object(panel_ui, "PanelItemDialog", return_value=dialog), \
+                mock.patch.object(Gtk, "MessageDialog") as error:
+            panel_ui.edit_panel_slot(0, page_id=page_id)
+            error.assert_called_once()
+        self.assertEqual(panel_slots(store.load()["config"])[0]["label"], "其他窗口已保存")
 
     def test_scale_updates_open_panel_proportionally_and_fits_full_grid_to_workarea(self):
         from gi.repository import Gdk, Gtk
@@ -1059,110 +1230,131 @@ class PanelLaunchTests(unittest.TestCase):
 
     def test_all_action_types_have_stable_fallback_icons(self):
         self.assertEqual(set(FALLBACK_ICON_NAMES),
-                         {"application", "file", "folder", "url"})
+                         {"application", "file", "folder", "url", "command"})
         self.assertTrue(all(FALLBACK_ICON_NAMES.values()))
 
-    def test_empty_tile_menu_exposes_four_direct_action_entries(self):
-        class FakeMenuItem(object):
-            def __init__(self, label):
-                self.label = label
-                self.callback = None
+    def test_empty_tile_menu_exposes_five_direct_action_entries(self):
+        from gi.repository import Gdk, Gtk
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no display for native menu widgets")
+        panel = QuickPanel()
+        panel.config = create_default_panel()
+        page_id = panel_page(panel.config)["id"]
+        menus = []
+        try:
+            with mock.patch.object(panel, "_edit") as edit:
+                menu = panel._build_item_menu(4, None, page_id)
+                menus.append(menu)
+                actions = [entry for entry in menu.get_children()
+                           if not isinstance(entry, Gtk.SeparatorMenuItem)]
+                self.assertEqual([entry.get_accessible().get_name() for entry in actions],
+                                 ["启动软件", "打开文件", "打开文件夹", "打开网址", "运行命令"])
+                for entry in actions:
+                    entry.activate()
+                self.assertEqual(edit.call_args_list, [
+                    mock.call(4, kind, page_id)
+                    for kind in ("application", "file", "folder", "url", "command")])
+            panel._clipboard = {"mode": "copy"}
+            menu = panel._build_item_menu(4, None, page_id)
+            menus.append(menu)
+            self.assertEqual(menu.get_children()[-1].get_accessible().get_name(), "粘贴")
+        finally:
+            for menu in menus:
+                menu.destroy()
+            panel.destroy()
 
-            def connect(self, signal, callback):
-                self.assert_signal = signal
-                self.callback = callback
+    def test_command_dialog_defaults_and_saved_fields_round_trip(self):
+        from gi.repository import Gdk
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no display for native command editor")
+        command_file = os.path.join(self.directory, "脚本 ' $(literal).py ")
+        dialog = PanelItemDialog(None, 0, initial_type="command")
+        try:
+            self.assertEqual(dialog.target_label.get_text(), "命令（sh）")
+            self.assertTrue(dialog.command_file_box.get_visible())
+            self.assertTrue(dialog.keep_terminal_open.get_active())
+            self.assertFalse(dialog.options_box.get_visible())
+            self.assertFalse(dialog.arguments_entry.get_visible())
+            self.assertFalse(dialog.choose_button.get_visible())
+            dialog.target_entry.set_text('  python3 "{file}"  ')
+            dialog.command_file_entry.set_text(command_file)
+            dialog.working_entry.set_text(self.directory)
+            dialog.keep_terminal_open.set_active(False)
+            saved = dialog.result_item()
+            self.assertEqual(saved['label'], '运行命令')
+            self.assertEqual(saved['target'], '  python3 "{file}"  ')
+            self.assertEqual(saved['commandFile'], command_file)
+            self.assertFalse(saved['keepTerminalOpen'])
+        finally:
+            dialog.destroy()
+        dialog = PanelItemDialog(None, 0, item=saved)
+        try:
+            self.assertEqual(dialog.result_item(), saved)
+            dialog.type_combo.set_active_id('url')
+            self.assertFalse(dialog.command_file_box.get_visible())
+            self.assertFalse(dialog.keep_terminal_open.get_visible())
+            self.assertFalse(dialog.working_box.get_visible())
+        finally:
+            dialog.destroy()
 
-        class FakeMenu(object):
-            last = None
+    def test_command_dialog_reports_missing_or_embedded_file_placeholder(self):
+        from gi.repository import Gdk
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no display for native command editor")
+        dialog = PanelItemDialog(None, 0, initial_type='command')
+        try:
+            dialog.target_entry.set_text('python3 {file}')
+            with self.assertRaisesRegex(ValueError, '请先选择文件'):
+                dialog.result_item()
+            dialog.command_file_entry.set_text(os.path.join(self.directory, 'script.py'))
+            dialog.target_entry.set_text('python3 "prefix {file}"')
+            with self.assertRaisesRegex(ValueError, '单独'):
+                dialog.result_item()
+        finally:
+            dialog.destroy()
 
-            def __init__(self):
-                self.items = []
-                FakeMenu.last = self
+    def test_command_tile_uses_shared_terminal_launcher(self):
+        item = {'type': 'command', 'target': 'printf example', 'keepTerminalOpen': True}
+        with mock.patch.object(panel_ui, 'launch_panel_command') as launch, \
+                mock.patch.object(panel_ui, '_application_records') as applications:
+            launch_panel_item(item)
+            launch.assert_called_once_with(item)
+            applications.assert_not_called()
 
-            def append(self, item):
-                self.items.append(item)
-
-            def show_all(self):
-                pass
-
-            def connect(self, _signal, _callback):
-                pass
-
-            def popup_at_pointer(self, _event):
-                pass
-
-        class Holder(object):
-            _editing = False
-
-            def __init__(self):
-                self.edits = []
-
-            def _edit(self, index, item_type=None, page_id=None):
-                self.edits.append((index, item_type))
-
-            def _menu_deactivated(self, _menu):
-                pass
-
-        holder = Holder()
-        event = type("Event", (object,), {"button": 3})()
-        with mock.patch("wgestures.panel_ui.Gtk.Menu", FakeMenu), \
-                mock.patch("wgestures.panel_ui.Gtk.MenuItem", FakeMenuItem):
-            self.assertTrue(QuickPanel._tile_press(
-                holder, None, event, 4, None))
-        self.assertEqual([item.label for item in FakeMenu.last.items], [
-            "启动软件", "打开文件", "打开文件夹", "打开网址"])
-        for item in FakeMenu.last.items:
-            item.callback(item)
-        self.assertEqual(holder.edits, [
-            (4, "application"), (4, "file"), (4, "folder"), (4, "url")])
-
-    def test_configured_tile_menu_keeps_only_edit_and_delete(self):
-        class FakeMenuItem(object):
-            def __init__(self, label):
-                self.label = label
-
-            def connect(self, _signal, _callback):
-                pass
-
-        class FakeMenu(object):
-            last = None
-
-            def __init__(self):
-                self.items = []
-                FakeMenu.last = self
-
-            def append(self, item):
-                self.items.append(item)
-
-            def show_all(self):
-                pass
-
-            def connect(self, _signal, _callback):
-                pass
-
-            def popup_at_pointer(self, _event):
-                pass
-
-        class Holder(object):
-            _editing = False
-
-            def _edit(self, _index, _item_type=None):
-                pass
-
-            def _delete(self, _index):
-                pass
-
-            def _menu_deactivated(self, _menu):
-                pass
-
-        event = type("Event", (object,), {"button": 3})()
-        with mock.patch("wgestures.panel_ui.Gtk.Menu", FakeMenu), \
-                mock.patch("wgestures.panel_ui.Gtk.MenuItem", FakeMenuItem):
-            QuickPanel._tile_press(
-                Holder(), None, event, 0,
-                {"type": "url", "target": "https://example.com"})
-        self.assertEqual(
-            [item.label for item in FakeMenu.last.items], ["编辑", "删除"])
+    def test_configured_tile_menu_includes_clipboard_actions(self):
+        from gi.repository import Gdk, Gtk
+        if Gdk.Screen.get_default() is None:
+            self.skipTest("no display for native menu widgets")
+        panel = QuickPanel()
+        panel.config = create_default_panel()
+        page_id = panel_page(panel.config)["id"]
+        item = {"id": "test", "type": "url", "label": "Test", "target": "https://example.com"}
+        panel_slots(panel.config)[0] = item
+        menus = []
+        try:
+            with mock.patch.object(panel, "_copy_slot") as copy_slot:
+                menu = panel._build_item_menu(0, item, page_id)
+                menus.append(menu)
+                actions = [entry for entry in menu.get_children()
+                           if not isinstance(entry, Gtk.SeparatorMenuItem)]
+                self.assertEqual([entry.get_accessible().get_name() for entry in actions],
+                                 ["编辑", "复制", "剪切", "删除"])
+                actions[1].activate()
+                actions[2].activate()
+                self.assertEqual(copy_slot.call_args_list, [
+                    mock.call(0, page_id, False), mock.call(0, page_id, True)])
+            panel._clipboard = {"mode": "copy"}
+            menu = panel._build_item_menu(0, item, page_id)
+            menus.append(menu)
+            actions = [entry for entry in menu.get_children()
+                       if not isinstance(entry, Gtk.SeparatorMenuItem)]
+            self.assertEqual([entry.get_accessible().get_name() for entry in actions],
+                             ["编辑", "复制", "剪切", "粘贴", "删除"])
+            self.assertTrue(actions[-1].get_style_context().has_class("panel-menu-delete"))
+        finally:
+            for menu in menus:
+                menu.destroy()
+            panel.destroy()
 
 
 if __name__ == "__main__":

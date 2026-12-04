@@ -24,7 +24,13 @@ def render():
 {root} .wgestures-quick-panel-tile:focus {{ border-color: {accent}; }}
 {root} .wgestures-panel-header {{ background-color: {header}; color: {headerText}; border-radius: 9px; }}
 {root} .wgestures-panel-expand:hover {{ background-color: {hover}; }}
-{root} .wgestures-panel-footer {{ color: {muted}; border-color: {line}; }}""".format(**s))
+{root} .wgestures-panel-footer {{ color: {muted}; border-color: {line}; }}
+{root} .wgestures-page-button {{ background-color: {empty}; color: {text}; border-color: {line}; }}
+{root} .wgestures-page-button:hover {{ background-color: {hover}; }}
+{root} .wgestures-page-button:focus {{ border-color: {accent}; }}
+{root} .wgestures-page-button:checked {{ background-color: {text}; color: {background}; border-color: {text}; }}
+{root} .wgestures-page-add {{ background-color: {hover}; color: {text}; }}
+{root} .wgestures-page-delete {{ background-color: transparent; border-color: transparent; }}""".format(**s))
     return "\n".join(rules) + "\n"
 
 

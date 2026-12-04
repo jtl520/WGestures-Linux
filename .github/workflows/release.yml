@@ -11,7 +11,7 @@ on:
       tag:
         description: Existing Git tag to publish
         required: true
-        default: v2.2.3
+        default: v2.2.4
 
 permissions:
   contents: write
@@ -207,10 +207,10 @@ jobs:
           notes_file="$RUNNER_TEMP/release-notes.md"
           printf '%s\n' \
             "CrossGestures $RELEASE_TAG" '' \
-            '- Windows 与 Linux 使用同一套设置页面、字体和手势编辑器，不再退回旧设置界面。' \
+            '- Windows 与 Linux 设置页均提供 17 个常规设置、8 类手势动作和 5 种窗口操作。' \
             '- 中键面板支持多页面、皮肤、缩放和默认展开状态；旧面板配置自动迁移。' \
             '- Windows x64 安装包内置完整 WebView2 运行库，可离线安装。' \
-            '- 导入预览、冲突校验、并发编辑保护及 Windows 高级动作均在统一设置页操作。' '' \
+            '- 完整备份覆盖常规设置、手势、应用规则和快捷面板。已有 Windows 专属手势继续按原配置执行。' '' \
             "Linux 安装：\`sudo apt install ./$package_name\`" \
             'Linux 首次运行：`wgestures --diagnose`，然后执行 `wgestures --enable`。' '' \
             "Windows 10/11 x64：运行 \`$windows_name\` 并同意 UAC；需要 .NET Framework 4.8。" \

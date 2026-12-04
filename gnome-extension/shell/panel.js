@@ -8,8 +8,10 @@ import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
 
-import {expandDesktopExec, matchesExecutableName, panelPage, PANEL_SLOT_COUNT, validPanelTarget, visiblePanelRows} from '../core/panel.js';
+import {expandDesktopExec, matchesExecutableName, panelPage, panelPageNumbers, PANEL_SLOT_COUNT, validPanelTarget, visiblePanelRows,
+    panelItemsEqual, panelSlotSnapshot, movePanelSlot, pastePanelSlot} from '../core/panel.js';
 import {PanelStore} from './storage.js';
 
 
@@ -18,6 +20,7 @@ const FALLBACK_ICONS = Object.freeze({
     file: 'text-x-generic-symbolic',
     folder: 'folder-symbolic',
     url: 'web-browser-symbolic',
+    command: 'utilities-terminal-symbolic',
 });
 
 const PANEL_ACTION_LABELS = Object.freeze({
@@ -25,6 +28,7 @@ const PANEL_ACTION_LABELS = Object.freeze({
     file: '打开文件',
     folder: '打开文件夹',
     url: '打开网址',
+    command: '运行命令',
 });
 
 const FILE_MANAGER_DESKTOP_IDS = Object.freeze([
@@ -55,7 +59,16 @@ export class QuickPanel {
         this._expanded = false;
         this._editing = false;
         this._scrollDelta = 0;
-        this._grab = null;
+        this._clipboard = null;
+        this._slotActors = [];
+        this._dragging = false;
+        this._dragSource = null;
+        this._dragPreview = null;
+        this._dragEndIdle = 0;
+        this._pressedTile = null;
+        this._tileReleaseIdle = 0;
+        this._focusBeforePanel = null;
+        this._focusBeforeDestroy = 0;
         this._faviconRequests = new Set();
         this.actor = new St.BoxLayout({
             vertical: true,
@@ -65,7 +78,28 @@ export class QuickPanel {
             style_class: 'wgestures-quick-panel',
         });
         this.actor.connect('captured-event', (_actor, event) => this._onCapturedEvent(event));
-        Main.uiGroup.add_child(this.actor);
+        // Catch outside clicks without a compositor grab. A modal POPUP grab
+        // filters desktop shortcuts and prevents screenshot clients selecting
+        // an area. This transparent sibling only participates in pointer pick.
+        this._inputShield = new St.Widget({reactive: true, visible: false});
+        this._inputShield.add_constraint(new Clutter.BindConstraint({
+            source: global.stage, coordinate: Clutter.BindCoordinate.ALL,
+        }));
+        this._inputShield.connect('button-press-event', (_actor, event) => this._onCapturedEvent(event));
+        // Keep screenshot/other override-redirect windows above both actors.
+        // Their frozen image includes the panel, while selection input goes
+        // to the screenshot window. Tracking chrome restores the input region
+        // after child menus/DND release their grabs on older Shell versions.
+        Main.layoutManager.addChrome(this._inputShield);
+        Main.layoutManager.addChrome(this.actor);
+        this._focusWindowSignal = global.display.connect('notify::focus-window', () => this._onWindowFocusChanged());
+        this._overviewSignal = Main.overview.connect('showing', () => this.close());
+        this._acceleratorSignal = global.display.connect('accelerator-activated', () => {
+            // Child menus still use Shell's standard modal menu machinery.
+            // Release their grab before an external shortcut opens a client.
+            if (this.visible && !this._dragging)
+                this._itemMenu?.close();
+        });
         this._skinSignal = settings?.connect('changed::panel-skin', () => this._refreshAppearance());
         this._scaleSignal = settings?.connect('changed::panel-scale', () => {
             if (this.visible) {
@@ -75,7 +109,9 @@ export class QuickPanel {
         });
         this._desktopSignal = this._desktopSettings.connect('changed::color-scheme', () => this._refreshAppearance());
         this._itemMenu = null;
-        this._itemMenuManager = new PopupMenu.PopupMenuManager(this.actor);
+        this._itemMenuManager = new PopupMenu.PopupMenuManager(this.actor, {
+            actionMode: Shell.ActionMode.NORMAL | Shell.ActionMode.POPUP,
+        });
         this._layout = {
             tileWidth: 104, tileHeight: 92, iconSize: 40,
             spacing: 8, padding: 12, radius: 16,
@@ -104,6 +140,10 @@ export class QuickPanel {
     }
 
     showAt(x, y) {
+        if (this._dragging || this._pressedTile) {
+            this._dirty = true;
+            return;
+        }
         if (!this.visible) {
             const expanded = this._settings?.get_boolean('panel-default-expanded') ?? false;
             if (this._expanded !== expanded) {
@@ -120,8 +160,22 @@ export class QuickPanel {
             monitorIndex >= 0 ? monitorIndex : global.display.get_current_monitor()
         );
         this._applyMonitorLayout(area);
-        if (this._dirty || !this._config)
-            this._reload();
+        if (this._dirty || !this._config) {
+            try { this._reload(); }
+            catch (error) {
+                Main.notifyError('CrossGestures 面板', error.message);
+                return;
+            }
+        }
+        if (!this.visible) {
+            this._windowBeforePanel = global.display.focus_window;
+            this._focusBeforePanel = global.stage.get_key_focus();
+            this._focusBeforeDestroy = this._focusBeforePanel?.connect?.('destroy', () => {
+                this._focusBeforePanel = null;
+                this._focusBeforeDestroy = 0;
+            }) || 0;
+        }
+        this._inputShield.show();
         this.actor.show();
         const [, width] = this.actor.get_preferred_width(-1);
         const [, height] = this.actor.get_preferred_height(width);
@@ -138,12 +192,7 @@ export class QuickPanel {
         const left = Math.max(area.x, Math.min(Math.round(x - scaledWidth / 2), area.x + area.width - scaledWidth));
         const top = Math.max(area.y, Math.min(Math.round(y - scaledHeight / 2), area.y + area.height - scaledHeight));
         this.actor.set_position(left, top);
-        // A regular Shell actor does not receive clicks routed to Wayland
-        // clients. Use the same modal input grab as Shell popup menus so an
-        // outside click reaches our dismissal handler.
-        if (!this._grab)
-            this._grab = Main.pushModal(this.actor, {actionMode: Shell.ActionMode.POPUP});
-        else
+        if (!this._externalPopup && !this.containsActor(global.stage.get_key_focus()))
             global.stage.set_key_focus(this.actor);
     }
 
@@ -177,14 +226,24 @@ export class QuickPanel {
     }
 
     close() {
-        this._itemMenu?.close();
-        if (this._grab) {
-            const grab = this._grab;
-            this._grab = null;
-            Main.popModal(grab);
+        if (this._dragging) {
+            this._closeAfterDrag = true;
+            return;
         }
+        this._itemMenu?.close();
+        this._clearTilePress();
+        this._inputShield?.hide();
         if (!this.visible)
             return;
+        // Do not steal focus back from a screenshot/editor window that opened
+        // through a desktop shortcut while the panel was visible.
+        if (this.containsActor(global.stage.get_key_focus()))
+            global.stage.set_key_focus(this._focusBeforePanel);
+        if (this._focusBeforeDestroy)
+            this._focusBeforePanel.disconnect(this._focusBeforeDestroy);
+        this._focusBeforePanel = null;
+        this._focusBeforeDestroy = 0;
+        this._externalPopup = false;
         this.actor.hide();
         this._onClosed?.();
     }
@@ -206,9 +265,56 @@ export class QuickPanel {
         return false;
     }
 
+    _onWindowFocusChanged() {
+        if (!this.visible)
+            return;
+        const window = global.display.focus_window;
+        if (window?.is_override_redirect()) {
+            // Screenshot overlays need both keyboard and pointer input, but
+            // must capture the still-visible panel before drawing their image.
+            this._externalPopup = true;
+            this._itemMenu?.close();
+            if (this.containsActor(global.stage.get_key_focus()))
+                global.stage.set_key_focus(null);
+        } else if (window && window !== this._windowBeforePanel) {
+            this.close();
+        } else if (this._externalPopup) {
+            this._externalPopup = false;
+            if (!global.stage.get_key_focus())
+                global.stage.set_key_focus(this.actor);
+        }
+    }
+
     _onCapturedEvent(event) {
         if (!this.visible)
             return Clutter.EVENT_PROPAGATE;
+        // A monitor notification must not destroy the pressed St.Button
+        // before a click or drag completes. Refresh after release/click instead.
+        if (event.type() === Clutter.EventType.BUTTON_RELEASE && this._pressedTile &&
+            event.get_button() === 1 && !this._tileReleaseIdle) {
+            this._tileReleaseIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                this._tileReleaseIdle = 0;
+                this._pressedTile = null;
+                if (this.visible && this._dirty)
+                    this._refreshContents();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+        if (this._dragging)
+            return Clutter.EVENT_PROPAGATE;
+        if (event.type() === Clutter.EventType.KEY_PRESS && !this._itemMenu?.isOpen && !this._editing &&
+            (event.get_state?.() & Clutter.ModifierType.CONTROL_MASK)) {
+            const key = event.get_key_symbol();
+            const target = this._focusedTile();
+            if (target && [Clutter.KEY_c, Clutter.KEY_C, Clutter.KEY_x, Clutter.KEY_X,
+                Clutter.KEY_v, Clutter.KEY_V].includes(key)) {
+                if (key === Clutter.KEY_v || key === Clutter.KEY_V)
+                    this._requestPaste(target, target._panelSlot);
+                else
+                    this._copySlot(target._panelSlot, key === Clutter.KEY_x || key === Clutter.KEY_X ? 'cut' : 'copy');
+                return Clutter.EVENT_STOP;
+            }
+        }
         if (event.type() === Clutter.EventType.KEY_PRESS &&
             event.get_key_symbol() === Clutter.KEY_Escape) {
             this.close();
@@ -240,8 +346,23 @@ export class QuickPanel {
         return Clutter.EVENT_PROPAGATE;
     }
 
+    _clearTilePress() {
+        if (this._tileReleaseIdle)
+            GLib.source_remove(this._tileReleaseIdle);
+        this._tileReleaseIdle = 0;
+        this._pressedTile = null;
+    }
+
     destroy() {
+        if (this._dragging) {
+            this._destroyAfterDrag = true;
+            this._dragPreview?.destroy();
+            return;
+        }
         this.close();
+        if (this._focusWindowSignal) global.display.disconnect(this._focusWindowSignal);
+        if (this._acceleratorSignal) global.display.disconnect(this._acceleratorSignal);
+        if (this._overviewSignal) Main.overview.disconnect(this._overviewSignal);
         if (this._skinSignal) this._settings.disconnect(this._skinSignal);
         if (this._scaleSignal) this._settings.disconnect(this._scaleSignal);
         this._desktopSettings.disconnect(this._desktopSignal);
@@ -251,22 +372,50 @@ export class QuickPanel {
         this._itemMenu?.destroy();
         this._itemMenu = null;
         this._itemMenuManager = null;
-        this.actor?.destroy();
+        if (this._inputShield) {
+            Main.layoutManager.removeChrome(this._inputShield);
+            this._inputShield.destroy();
+        }
+        this._inputShield = null;
+        if (this.actor) {
+            Main.layoutManager.removeChrome(this.actor);
+            this.actor.destroy();
+        }
         this.actor = null;
         this._store = null;
         this._config = null;
         this._faviconRequests = null;
+        this._clipboard = null;
+        this._slotActors = [];
     }
 
     _refreshContents() {
         this._dirty = true;
+        // Atomic page saves may deliver a delayed monitor notification after
+        // the user opens a menu. Keep its source actor alive until it closes.
+        const menu = this._itemMenu;
+        if (menu?.isOpen) {
+            if (!menu._panelRefreshPending) {
+                menu._panelRefreshPending = true;
+                menu.connect('open-state-changed', (_menu, open) => {
+                    if (!open)
+                        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                            if (this.visible && this._dirty)
+                                this._refreshContents();
+                            return GLib.SOURCE_REMOVE;
+                        });
+                });
+            }
+            return;
+        }
         // A file update can add rows while the popup is already open. Refit
         // its transformed size and anchor as well as rebuilding the contents.
-        if (this.visible)
+        if (this.visible && !this._dragging)
             this.showAt(...this._anchor);
     }
 
     _reload() {
+        const focus = this._focusedTile()?._panelSlot;
         this._itemMenu?.destroy();
         this._itemMenu = null;
         const loaded = this._store.load();
@@ -275,6 +424,7 @@ export class QuickPanel {
         this._dirty = false;
         for (const child of this.actor.get_children())
             child.destroy();
+        this._slotActors = [];
         const header = new St.BoxLayout({style_class: 'wgestures-panel-header'});
         header.add_child(new St.Label({text: '快捷启动', x_expand: true}));
         const expand = new St.Button({label: this._expanded ? '完成' : '展开',
@@ -300,16 +450,38 @@ export class QuickPanel {
         }
         const footer = new St.BoxLayout({vertical: true, style_class: 'wgestures-panel-footer',
             style: `spacing: ${Math.max(6, this._layout.spacing)}px;`});
-        const navigation = new St.BoxLayout({style: `spacing: ${this._layout.spacing}px;`});
+        const navigation = new St.BoxLayout({style_class: 'wgestures-panel-navigation',
+            style: `spacing: ${Math.max(2, Math.round(3 * this._layout.tileWidth / 84))}px;`});
         const pageIndex = this._config.pages.indexOf(page);
-        this._pagePrevious = this._pageButton('‹', '上一页', pageIndex > 0, () => this._changePage(-1));
-        this._pageNext = this._pageButton('›', '下一页', pageIndex < this._config.pages.length - 1, () => this._changePage(1));
-        this._pagePositionLabel = new St.Label({text: `${pageIndex + 1} / ${this._config.pages.length} 页`,
-            x_expand: true, x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER});
-        this._pageAdd = this._pageButton('＋', '新增空白页', true, () => this._addPage());
-        this._pageDelete = this._pageButton('删除页', '删除当前页', this._config.pages.length > 1,
+        this._pagePrevious = this._pageButton('go-previous-symbolic', '上一页', pageIndex > 0, () => this._changePage(-1));
+        this._pageNext = this._pageButton('go-next-symbolic', '下一页', pageIndex < this._config.pages.length - 1, () => this._changePage(1));
+        this._pageAdd = this._pageButton('list-add-symbolic', '新增空白页', true, () => this._addPage());
+        this._pageAdd.add_style_class_name('wgestures-page-add');
+        this._pageDelete = this._pageButton('user-trash-symbolic', '删除当前页', this._config.pages.length > 1,
             () => this._showDeletePageMenu(this._pageDelete, page.id));
-        for (const control of [this._pagePrevious, this._pagePositionLabel, this._pageNext, this._pageAdd, this._pageDelete])
+        this._pageDelete.add_style_class_name('wgestures-page-delete');
+        navigation.add_child(this._pagePrevious);
+        this._pageNumbers = [];
+        for (const number of panelPageNumbers(pageIndex + 1, this._config.pages.length)) {
+            if (number === null) {
+                navigation.add_child(new St.Label({text: '…', y_align: Clutter.ActorAlign.CENTER,
+                    style: `width: ${Math.round(18 * this._layout.tileWidth / 84)}px; text-align: center;`}));
+                continue;
+            }
+            const target = this._config.pages[number - 1];
+            const current = target.id === page.id;
+            const button = this._pageButton(String(number),
+                `第 ${number} 页，共 ${this._config.pages.length} 页：${target.name}${current ? '，当前页' : ''}`,
+                true, () => this._selectPage(target.id), true);
+            button._pageId = target.id;
+            if (current)
+                button.add_style_pseudo_class('checked');
+            this._pageNumbers.push(button);
+            navigation.add_child(button);
+        }
+        navigation.add_child(this._pageNext);
+        navigation.add_child(new St.Widget({x_expand: true}));
+        for (const control of [this._pageAdd, this._pageDelete])
             navigation.add_child(control);
         footer.add_child(navigation);
         const status = new St.BoxLayout();
@@ -317,34 +489,66 @@ export class QuickPanel {
         status.add_child(new St.Label({text: 'Esc 关闭'}));
         footer.add_child(status);
         this.actor.add_child(footer);
+        this._updateCutMarks();
+        if (focus) {
+            const tile = this._slotActors.find(actor => actor._panelSlot.pageId === focus.pageId && actor._panelSlot.index === focus.index);
+            tile?.grab_key_focus();
+        }
         for (const warning of loaded.warnings)
             Main.notifyError('CrossGestures 面板', warning);
     }
 
-    _pageButton(label, accessibleName, enabled, action) {
-        const button = new St.Button({label, accessible_name: accessibleName,
-            reactive: enabled, can_focus: enabled, style_class: 'wgestures-panel-expand',
+    _pageButton(content, accessibleName, enabled, action, numbered = false) {
+        const factor = this._layout.tileWidth / 84;
+        const size = Math.round(38 * factor);
+        const button = new St.Button({accessible_name: accessibleName,
+            reactive: enabled, can_focus: enabled, style_class: 'wgestures-page-button',
+            y_align: Clutter.ActorAlign.CENTER,
+            style: `width: ${size}px; height: ${size}px; ` +
+                `font-size: ${Math.round(13 * factor)}px;`,
             opacity: enabled ? 255 : 90});
+        const chevron = content === 'go-previous-symbolic' ? 'left' :
+            content === 'go-next-symbolic' ? 'right' : null;
+        const icon = chevron ? {gicon: new Gio.FileIcon({file:
+            Gio.File.new_for_uri(import.meta.url).get_parent().get_parent()
+                .resolve_relative_path(`icons/crossgestures-chevron-${chevron}-symbolic.svg`),
+        })} : {icon_name: content};
+        button.set_child(numbered ? new St.Label({text: content, y_align: Clutter.ActorAlign.CENTER}) :
+            new St.Icon({...icon, icon_size: Math.round(24 * factor)}));
         button.connect('clicked', action);
         return button;
     }
 
+    _selectPage(pageId) {
+        if (this._itemMenu?.isOpen || this._editing || this._dragging)
+            return;
+        this._updatePages(config => {
+            const page = panelPage(config, pageId);
+            if (config.activePageId === page.id)
+                return false;
+            config.activePageId = page.id;
+        });
+    }
+
     _updatePages(update) {
+        let result;
         try {
             // Editors and file monitors may have saved another page since the
             // current grid was built. Always mutate the latest complete file.
-            const config = this._store.load().config;
-            if (update(config) === false)
-                return;
-            this._store.save(config);
-            this._refreshContents();
+            result = this._store.update(update);
         } catch (error) {
             Main.notifyError('CrossGestures 面板', error.message);
+            return false;
         }
+        if (result.changed) {
+            try { this._refreshContents(); }
+            catch (error) { Main.notifyError('CrossGestures 面板', error.message); }
+        }
+        return result.changed;
     }
 
     _changePage(delta) {
-        if (this._itemMenu?.isOpen || this._editing)
+        if (this._itemMenu?.isOpen || this._editing || this._dragging)
             return;
         this._updatePages(config => {
             const current = panelPage(config, this._config?.activePageId);
@@ -357,7 +561,7 @@ export class QuickPanel {
     }
 
     _addPage() {
-        if (this._itemMenu?.isOpen || this._editing)
+        if (this._itemMenu?.isOpen || this._editing || this._dragging)
             return;
         this._updatePages(config => {
             const ids = new Set(config.pages.map(page => page.id));
@@ -373,19 +577,14 @@ export class QuickPanel {
     _showDeletePageMenu(button, pageId) {
         if (this._editing || this._config.pages.length <= 1)
             return;
-        this._itemMenu?.destroy();
-        const menu = new PopupMenu.PopupMenu(button, 0.5, St.Side.TOP);
-        this._itemMenu = menu;
-        Main.uiGroup.add_child(menu.actor);
-        menu.actor.connect('captured-event', (_actor, event) => this._onCapturedEvent(event));
-        this._itemMenuManager.addMenu(menu);
-        menu.addAction('确认删除此页及全部快捷项', () => {
+        const menu = this._createItemMenu(button);
+        this._addItemMenuAction(menu, '确认删除此页及全部快捷项', () => {
             GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
                 this._deletePage(pageId);
                 return GLib.SOURCE_REMOVE;
             });
-        });
-        menu.addAction('取消', () => {});
+        }, 'user-trash-symbolic', true);
+        this._addItemMenuAction(menu, '取消', () => {}, 'window-close-symbolic');
         menu.open();
     }
 
@@ -433,45 +632,239 @@ export class QuickPanel {
                 `height: ${this._layout.tileHeight}px; ` +
                 `padding: ${Math.max(5, this._layout.spacing)}px;`,
         });
+        const snapshot = panelSlotSnapshot(this._config, this._config.activePageId, index);
+        button._panelSlot = snapshot;
+        this._slotActors.push(button);
         button.connect('button-press-event', (_actor, event) => {
-            const mouseButton = event.get_button();
-            if (mouseButton === 3 || (mouseButton === 1 && !item)) {
+            if (event.get_button() === 1)
+                this._pressedTile = button;
+            if (event.get_button() === 3 && !this._dragging) {
+                button.grab_key_focus();
                 this._showItemMenu(button, index, item);
-                return 1;
+                return Clutter.EVENT_STOP;
             }
-            if (mouseButton === 1 && item) {
+            return Clutter.EVENT_PROPAGATE;
+        });
+        // St.Button emits clicked only on release. DND arbitrates the drag
+        // threshold, and the end-of-drag idle suppresses the final release.
+        button.connect('clicked', () => {
+            if (this._dragging)
+                return;
+            if (item) {
                 this.close();
                 this._execute(item);
-                return 1;
+            } else {
+                this._showItemMenu(button, index, item);
             }
-            return 0;
         });
+        const delegate = {
+            owner: this, actor: button, snapshot,
+            handleDragOver: source => this._validDragSource(source, snapshot)
+                ? DND.DragMotionResult.MOVE_DROP : DND.DragMotionResult.NO_DROP,
+            acceptDrop: source => this._acceptSlotDrop(source, snapshot),
+            getDragActorSource: () => button,
+            getDragActor: () => {
+                const preview = new Clutter.Clone({source: button});
+                preview.set_size(...button.get_transformed_size());
+                this._dragPreview = preview;
+                preview.connect('destroy', () => { if (this._dragPreview === preview) this._dragPreview = null; });
+                return preview;
+            },
+        };
+        button._delegate = delegate;
+        if (item) {
+            const draggable = DND.makeDraggable(button, {dragActorOpacity: 180});
+            draggable.connect('drag-begin', () => {
+                this._dragging = true;
+                this._clearTilePress();
+                this._dragSource = delegate;
+                this._itemMenu?.close();
+            });
+            draggable.connect('drag-end', () => this._finishSlotDrag());
+        }
         return button;
     }
 
-    _showItemMenu(button, index, item) {
-        const pageId = panelPage(this._config).id;
+    _validDragSource(source, target) {
+        return this._dragging && source === this._dragSource && source?.owner === this &&
+            source.snapshot.pageId === target.pageId && source.snapshot.index !== target.index;
+    }
+
+    _acceptSlotDrop(source, target) {
+        if (!this._validDragSource(source, target))
+            return false;
+        return this._updatePages(config => movePanelSlot(config, source.snapshot, target));
+    }
+
+    _finishSlotDrag() {
+        if (this._dragEndIdle)
+            return;
+        // GNOME emits drag-end before popping its own modal grab. Never
+        // destroy source/target actors in that signal.
+        this._dragEndIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._dragEndIdle = 0;
+            this._dragging = false;
+            this._dragSource = this._dragPreview = null;
+            if (this._destroyAfterDrag) {
+                this._destroyAfterDrag = false;
+                this.destroy();
+            } else if (this._closeAfterDrag) {
+                this._closeAfterDrag = false;
+                this.close();
+            } else if (this._dirty) {
+                this._refreshContents();
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _focusedTile() {
+        let actor = global.stage?.get_key_focus?.();
+        while (actor && actor !== this.actor) {
+            if (this._slotActors?.includes(actor))
+                return actor;
+            actor = actor.get_parent?.();
+        }
+        return null;
+    }
+
+    _copySlot(snapshot, mode) {
+        if (!snapshot.item || this._dragging || this._editing)
+            return;
+        this._clipboard = {mode, source: JSON.parse(JSON.stringify(snapshot))};
+        this._updateCutMarks();
+    }
+
+    _updateCutMarks() {
+        const source = this._clipboard?.mode === 'cut' ? this._clipboard.source : null;
+        for (const actor of this._slotActors || []) {
+            const target = actor._panelSlot;
+            actor.opacity = source && source.pageId === target.pageId && source.index === target.index &&
+                panelItemsEqual(source.item, target.item) ? 110 : 255;
+        }
+    }
+
+    _requestPaste(button, target) {
+        const clipboard = this._clipboard;
+        if (!clipboard || this._dragging || this._editing)
+            return;
+        if (clipboard.mode === 'cut' && clipboard.source.pageId === target.pageId && clipboard.source.index === target.index)
+            return;
+        const paste = () => {
+            if (this._clipboard !== clipboard)
+                return;
+            if (this._updatePages(config => pastePanelSlot(config, clipboard, target,
+                () => `slot-${GLib.uuid_string_random()}`)) && clipboard.mode === 'cut') {
+                this._clipboard = null;
+                this._updateCutMarks();
+            }
+        };
+        if (!target.item) {
+            paste();
+            return;
+        }
+        const menu = this._createItemMenu(button);
+        this._addItemMenuAction(menu, '确认替换此格子', () => {
+            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => { paste(); return GLib.SOURCE_REMOVE; });
+        }, 'edit-paste-symbolic');
+        this._addItemMenuAction(menu, '取消', () => {}, 'window-close-symbolic');
+        menu.open();
+    }
+
+    _createItemMenu(button) {
         this._itemMenu?.destroy();
         const menu = new PopupMenu.PopupMenu(button, 0.5, St.Side.TOP);
         this._itemMenu = menu;
+        menu.actor.add_style_class_name('wgestures-item-menu');
+        // Menus live outside the scaled panel. Scale their logical dimensions
+        // instead of transforming the actor so Shell can still fit them to the
+        // monitor and route pointer/keyboard input through its normal menu code.
+        const scale = this.actor.scale_x || 1;
+        menu._panelMenuScale = scale;
+        menu.box.set_style(`min-width: ${184 * scale}px; padding: ${6 * scale}px; ` +
+            `border-radius: ${12 * scale}px; font-size: ${13 * scale}px;`);
         Main.uiGroup.add_child(menu.actor);
         // A child menu has its own modal grab. Its captured events start at
         // that actor, so it must also handle dismissal of the whole panel.
         menu.actor.connect('captured-event', (_actor, event) => this._onCapturedEvent(event));
+        const fitToWorkArea = () => {
+            if (!menu.isOpen || !menu.actor.has_allocation())
+                return;
+            // BoxPointer only flips when a whole menu fits above/below its
+            // source. At large scales neither side may fit, even though the
+            // menu itself fits the monitor. This arrowless menu may overlap
+            // its source; translate its final allocation back into the area.
+            const monitor = Main.layoutManager.findIndexForActor(button);
+            const area = Main.layoutManager.getWorkAreaForMonitor(monitor >= 0
+                ? monitor : global.display.get_current_monitor());
+            const [x, y] = menu.actor.get_transformed_position();
+            const [width, height] = menu.actor.get_transformed_size();
+            const originX = x - menu.actor.translation_x;
+            const originY = y - menu.actor.translation_y;
+            menu.actor.translation_x = Math.max(area.x,
+                Math.min(originX, area.x + area.width - width)) - originX;
+            menu.actor.translation_y = Math.max(area.y,
+                Math.min(originY, area.y + area.height - height)) - originY;
+        };
+        menu.actor.connect('notify::allocation', fitToWorkArea);
+        // Keyboard reopening can reuse the same allocation while BoxPointer
+        // animates translation back to zero. Reapply the final boundary after
+        // that animation instead of leaving the last rows outside the screen.
+        menu.actor.connect('transitions-completed', fitToWorkArea);
         this._itemMenuManager.addMenu(menu);
+        return menu;
+    }
+
+    _addItemMenuAction(menu, label, callback, icon, danger = false) {
+        const action = menu.addAction(label, callback, icon);
+        const scale = menu._panelMenuScale;
+        action.set_style(`height: ${24 * scale}px; padding: ${4 * scale}px ${9 * scale}px; ` +
+            `spacing: ${10 * scale}px; border-radius: ${7 * scale}px;`);
+        action._icon.set_style(`icon-size: ${18 * scale}px; width: ${18 * scale}px; height: ${18 * scale}px;`);
+        if (danger)
+            action.add_style_class_name('wgestures-item-menu-danger');
+        return action;
+    }
+
+    _addItemMenuSeparator(menu) {
+        const separator = new PopupMenu.PopupSeparatorMenuItem();
+        const scale = menu._panelMenuScale;
+        separator.set_style(`height: ${scale}px; padding: ${5 * scale}px ${8 * scale}px; margin: 0;`);
+        menu.addMenuItem(separator);
+    }
+
+    _showItemMenu(button, index, item) {
+        const pageId = panelPage(this._config).id;
+        const snapshot = panelSlotSnapshot(this._config, pageId, index);
+        const menu = this._createItemMenu(button);
         if (item) {
-            menu.addAction('编辑', () => this._edit(index, null, pageId));
-            menu.addAction('删除', () => {
+            this._addItemMenuAction(menu, '编辑', () => this._edit(index, null, pageId), 'document-edit-symbolic');
+            this._addItemMenuSeparator(menu);
+            this._addItemMenuAction(menu, '复制', () => this._copySlot(snapshot, 'copy'), 'edit-copy-symbolic');
+            this._addItemMenuAction(menu, '剪切', () => this._copySlot(snapshot, 'cut'), 'edit-cut-symbolic');
+        } else {
+            for (const [type, label] of Object.entries(PANEL_ACTION_LABELS))
+                this._addItemMenuAction(menu, label, () => this._edit(index, type, pageId), FALLBACK_ICONS[type]);
+        }
+        if (this._clipboard) {
+            if (!item) this._addItemMenuSeparator(menu);
+            this._addItemMenuAction(menu, '粘贴', () => {
+                GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                    if (this.visible && button.get_parent()) this._requestPaste(button, snapshot);
+                    return GLib.SOURCE_REMOVE;
+                });
+            }, 'edit-paste-symbolic');
+        }
+        if (item) {
+            this._addItemMenuSeparator(menu);
+            this._addItemMenuAction(menu, '删除', () => {
                 // Rebuilding the tile grid also destroys the menu source.
                 // Defer it until the activation signal has unwound.
                 GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
                     this._delete(index, pageId);
                     return GLib.SOURCE_REMOVE;
                 });
-            });
-        } else {
-            for (const [type, label] of Object.entries(PANEL_ACTION_LABELS))
-                menu.addAction(label, () => this._edit(index, type, pageId));
+            }, 'user-trash-symbolic', true);
         }
         menu.open();
     }
@@ -630,10 +1023,33 @@ export class QuickPanel {
         return executable;
     }
 
+    _runCommand(item) {
+        // GTK and Shell share one command/terminal launcher. Pass the complete
+        // item as one argv entry; the shell never interprets this JSON payload.
+        const process = Gio.Subprocess.new(
+            ['wgestures', '--run-panel-command', JSON.stringify(item)],
+            Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE
+        );
+        process.communicate_utf8_async(null, null, (source, result) => {
+            try {
+                const [_ok, _stdout, stderr] = source.communicate_utf8_finish(result);
+                if (!source.get_successful())
+                    Main.notifyError('CrossGestures 命令启动失败',
+                        stderr?.trim() || '无法打开终端，请检查命令和文件路径。');
+            } catch (error) {
+                Main.notifyError('CrossGestures 命令启动失败', error.message);
+            }
+        });
+    }
+
     _execute(item) {
         try {
             if (!validPanelTarget(item.type, item.target))
                 throw new Error('格子目标无效');
+            if (item.type === 'command') {
+                this._runCommand(item);
+                return;
+            }
             const context = global.create_app_launch_context(global.get_current_time(), -1);
             if (item.type === 'application') {
                 const application = Gio.DesktopAppInfo.new(item.target);

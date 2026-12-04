@@ -11,6 +11,8 @@ function check(value, message) { if (!value) throw new Error(message); }
 
 export async function run() {
     await Scripting.sleep(1000);
+    Main.overview.hide();
+    await Scripting.sleep(250);
     check(GLib.get_user_config_dir() !== GLib.build_filenamev([GLib.get_home_dir(), '.config']),
         'This smoke requires a private configuration');
     const output = GLib.getenv('CROSSGESTURES_SCALE_REPORT_DIR');
@@ -111,7 +113,7 @@ export async function run() {
         check(panel.actor.get_children()[1].get_children()[0] === firstTile, 'Scale update rebuilt configured tiles');
         check(Math.abs(bounds(panel.actor).width - reports.find(item => item.percentage === 100).panel.width * .8) < 1,
             'Visible panel did not update to 80%');
-        check(Main.modalCount === initialModals + 1, 'Scale update duplicated the input grab');
+        check(Main.modalCount === initialModals, 'Scale update duplicated the input grab');
         check(extension.getSettings().get_int('panel-scale') === 80,
             'Saved percentage could not be read back');
         await clickActor(panel.actor.get_children()[1].get_children()[2]);
@@ -153,7 +155,7 @@ export async function run() {
             reloaded.x + reloaded.width <= area.x + area.width + 1 &&
             reloaded.y + reloaded.height <= area.y + area.height + 1,
         'Configuration refresh left a scaled panel outside the workarea');
-        check(Main.modalCount === initialModals + 1, 'Configuration refresh duplicated the modal grab');
+        check(Main.modalCount === initialModals, 'Configuration refresh duplicated the modal grab');
         await escape();
         check(!panel.visible && Main.modalCount === initialModals, 'Configuration refresh broke Escape');
         panel._store.save(config);

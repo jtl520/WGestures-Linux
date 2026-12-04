@@ -10,6 +10,8 @@ using Newtonsoft.Json.Linq;
 using WGestures.App.Gui.Model;
 using WGestures.App.Migrate;
 using WGestures.App.QuickPanel;
+using WGestures.Common.Config.Impl;
+using WGestures.Core.Persistence.Impl;
 using WGestures.Common.OsSpecific.Windows;
 using WGestures.Core;
 using WGestures.Core.Commands;
@@ -68,6 +70,7 @@ namespace WGestures.App.Gui.Windows
                 ["minimize-to-tray"] = c.Config.Get("MinimizeToTray", true),
                 ["trigger-buttons"] = new JArray(Buttons.Where(b => (c.PathTrackerTriggerButton & b.Value) != 0).Select(b => b.Key)),
                 ["middle-panel-enabled"] = c.MiddlePanelEnabled,
+                ["ctrl-panel-enabled"] = c.CtrlPanelEnabled,
                 ["panel-skin"] = PanelSkins.IsValid(c.Config.Get(ConfigKeys.PanelSkin, "system"))
                     ? c.Config.Get(ConfigKeys.PanelSkin, "system") : "system",
                 ["panel-scale"] = QuickPanelForm.NormalizeScalePercent(c.Config.Get<object>(ConfigKeys.PanelScale, 100)),
@@ -181,6 +184,11 @@ namespace WGestures.App.Gui.Windows
             };
             using (var sha = SHA256.Create())
                 snapshot["revision"] = Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(snapshot.ToString(Formatting.None))));
+            // Runtime health is not persisted configuration. A hook recovering
+            // while editing must not create a spurious revision conflict.
+            var ctrlNotice = controller.CtrlPanelNotice;
+            if (!string.IsNullOrEmpty(ctrlNotice))
+                snapshot["capabilities"]["ctrlPanelNotice"] = ctrlNotice;
             return snapshot;
         }
 
@@ -224,11 +232,14 @@ namespace WGestures.App.Gui.Windows
                     var values = value as JArray;
                     if (values == null || values.Any(v => v.Type != JTokenType.String || !Buttons.ContainsKey((string)v)) || values.Distinct(new JTokenEqualityComparer()).Count() != values.Count)
                         throw new ArgumentException("触发按钮无效。");
-                    if (values.Count == 0 && !c.MiddlePanelEnabled) throw new ArgumentException("请至少保留一个手势按钮或中键面板。");
+                    if (values.Count == 0 && !c.MiddlePanelEnabled && !c.CtrlPanelEnabled) throw new ArgumentException("请至少保留一个手势按钮或面板入口。");
                     c.PathTrackerTriggerButton = values.Aggregate(GestureTriggerButton.None, (current, v) => current | Buttons[(string)v]); break;
                 case "middle-panel-enabled":
-                    if (!Boolean(value) && c.PathTrackerTriggerButton == GestureTriggerButton.None) throw new ArgumentException("请至少保留一个手势按钮或中键面板。");
+                    if (!Boolean(value) && c.PathTrackerTriggerButton == GestureTriggerButton.None && !c.CtrlPanelEnabled) throw new ArgumentException("请至少保留一个手势按钮或面板入口。");
                     c.MiddlePanelEnabled = Boolean(value); break;
+                case "ctrl-panel-enabled":
+                    if (!Boolean(value) && c.PathTrackerTriggerButton == GestureTriggerButton.None && !c.MiddlePanelEnabled) throw new ArgumentException("请至少保留一个手势按钮或面板入口。");
+                    c.CtrlPanelEnabled = Boolean(value); break;
                 case "panel-skin":
                     if (value == null || value.Type != JTokenType.String || !PanelSkins.IsValid((string)value))
                         throw new ArgumentException("未知面板皮肤。");
@@ -303,9 +314,13 @@ namespace WGestures.App.Gui.Windows
             else if (method == "fullImportApply")
             {
                 if (pendingFullImport == null || (string)p["token"] != fullImportToken) throw new ArgumentException("导入预览已失效，请重新选择文件。");
-                controller.Import(pendingFullImport, true, true, true);
-                controller.Config.Save(); controller.NotifyPanelAppearanceChanged();
+                var restoredPanel = pendingFullImport.Panel;
+                if (restoredPanel == null) RestoreSettingsAndGestures();
+                else new PanelStore().RestoreWith(restoredPanel, RestoreSettingsAndGestures);
                 pendingFullImport = null; fullImportToken = null;
+                if (restoredPanel != null) controller.NotifyPanelLayoutRestored();
+                controller.NotifyPanelAppearanceChanged();
+                return new JObject { ["snapshot"] = Snapshot() };
             }
             else if (method == "profileSave") SaveProfile(p);
             else if (method == "profileToggle") Profile((string)p["id"]).IsGesturingEnabled = Boolean(p["enabled"]);
@@ -369,6 +384,8 @@ namespace WGestures.App.Gui.Windows
         private static AbstractCommand ReadAction(JObject raw, AbstractCommand original)
         {
             if (raw == null) throw new ArgumentException("动作类型无效。");
+            // A rename or trigger edit also keeps native command fields outside the shared editor.
+            if (original != null && JToken.DeepEquals(raw, ActionSnapshot(original))) return original;
             var type = (string)raw["type"];
             // Explicit scalar DTOs; never instantiate a type supplied by the web page.
             if (type == "CmdAction") return new CmdCommand { Code = TextValue(raw["command"]), ShowWindow = OptionalBoolean(raw, "showWindow", true), AutoSetWorkingDir = OptionalBoolean(raw, "autoSetWorkingDir", true) };
@@ -437,17 +454,48 @@ namespace WGestures.App.Gui.Windows
         }
 
         public string Export(string path, string profileId) { return controller.ExportPortableTo(path, Profile(profileId)).ToUserMessage("导出"); }
+
+        private void RestoreSettingsAndGestures()
+        {
+            var config = (PlistConfig)controller.Config;
+            var previousConfig = new PlistConfig();
+            previousConfig.Import(config);
+            var gesturesPath = AppSettings.GesturesFilePath;
+            var previousGestures = new JsonGestureIntentStore(gesturesPath, AppSettings.GesturesFileVersion);
+            var files = new[] { config.PlistPath, config.PlistPath + ".bak", gesturesPath, gesturesPath + ".bak" }
+                .ToDictionary(path => path, path => File.Exists(path) ? File.ReadAllBytes(path) : null);
+            try
+            {
+                controller.Import(pendingFullImport, true, true, true);
+                controller.Config.Save();
+                controller.IntentStore.Save();
+            }
+            catch
+            {
+                try
+                {
+                    config.ReplaceWith(previousConfig);
+                    controller.Import(new ConfigAndGestures(previousConfig, previousGestures), true, true, false);
+                }
+                finally
+                {
+                    foreach (var file in files) PanelStore.RestoreFile(file.Key, file.Value);
+                }
+                throw;
+            }
+        }
         public string ExportFull(string path)
         {
             controller.Config.Save(); controller.IntentStore.Save(); controller.ExportTo(path);
-            return "已导出完整 Windows 配置。";
+            return "已导出常规设置、手势和快捷面板。";
         }
         public JObject PrepareFullImport(string path)
         {
             if (!String.Equals(Path.GetExtension(path), ".wgb", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("请选择 .wgb 完整备份。");
             if (new FileInfo(path).Length > 50 * 1024 * 1024) throw new ArgumentException("备份文件不能超过 50 MB。");
             pendingFullImport = MigrateService.Import(path); fullImportToken = Guid.NewGuid().ToString("N");
-            return new JObject { ["token"] = fullImportToken, ["message"] = "将恢复备份中的常规设置并合并全部 Windows 手势；相同触发手势由备份替换。" };
+            var panelNotice = pendingFullImport.Panel == null ? "此备份未包含快捷面板，保留当前面板。" : "快捷面板将替换为备份中的布局。";
+            return new JObject { ["token"] = fullImportToken, ["message"] = "将恢复常规设置并合并手势，相同触发手势由备份替换。" + panelNotice };
         }
         public JObject PrepareImport(string path)
         {

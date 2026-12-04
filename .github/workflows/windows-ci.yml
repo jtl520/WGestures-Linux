@@ -78,6 +78,10 @@ jobs:
         shell: pwsh
         run: ./tools/Test-WindowsCompactPanel.ps1
 
+      - name: Test panel terminal commands
+        shell: pwsh
+        run: ./tools/Test-WindowsPanelCommand.ps1 -ApplicationPath "$PWD\WGestures.App\bin\Release\CrossGestures.exe"
+
       - name: Upload settings verification
         if: always()
         uses: actions/upload-artifact@v4
@@ -94,6 +98,7 @@ jobs:
             build/windows-panel-runtime/*.log
             build/windows-compact-panel/*.json
             build/windows-compact-panel/*.png
+            build/windows-panel-command/
           if-no-files-found: ignore
 
       - name: Build EXE installer

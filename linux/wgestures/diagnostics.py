@@ -152,6 +152,23 @@ def backend_readiness(backend, gnome, x11, dependencies, settings_available, evd
     return not problems, problems
 
 
+def x11_daemon_status():
+    try:
+        with open(runtime_status_path(), "r") as stream:
+            status = json.load(stream)
+        pid = int(status["pid"])
+        if pid <= 0:
+            return None
+        os.kill(pid, 0)
+        if status.get("processStart"):
+            with open("/proc/{0}/stat".format(pid)) as stream:
+                if stream.read().rsplit(")", 1)[1].split()[19] != status["processStart"]:
+                    return None
+        return status
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
 def collect_diagnostics(probe_x11=True):
     release = _os_release()
     session_type = os.environ.get("XDG_SESSION_TYPE", "")
@@ -162,7 +179,7 @@ def collect_diagnostics(probe_x11=True):
             session_type = "x11"
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
     shell_major = gnome_shell_major() if "gnome" in desktop.lower() else None
-    from .evdev_backend import probe_evdev
+    from .evdev_backend import ctrl_panel_notice, probe_evdev
     evdev = probe_evdev() if session_type == "wayland" else {}
     gnome = probe_gnome() if session_type == "wayland" else {"available": False}
     backend, unsupported_reason = select_backend(
@@ -196,21 +213,25 @@ def collect_diagnostics(probe_x11=True):
             connection.close()
         except Exception as error:  # Xlib uses several protocol exception types.
             x11["error"] = str(error)
-    try:
-        with open(runtime_status_path(), "r") as stream:
-            status = json.load(stream)
-        os.kill(int(status["pid"]), 0)
+    status = x11_daemon_status()
+    if status:
         x11["daemon"] = status
         x11["triggerGrabStatus"] = status.get("triggerGrabStatus", "active")
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
     ready, problems = backend_readiness(backend, gnome, x11, dependencies, settings.available, evdev)
+    warnings = []
+    if backend == 'evdev':
+        evdev['ctrlPanelEnabled'] = bool(settings.get('ctrl-panel-enabled'))
+        notice = ctrl_panel_notice(evdev, evdev['ctrlPanelEnabled'])
+        evdev['ctrlPanelNotice'] = notice
+        if notice:
+            warnings.append(notice)
     if configuration_error:
         ready = False
         problems.append("配置无法读取（原文件已保留）：" + configuration_error)
     return {
         "ready": ready,
         "problems": problems,
+        "warnings": warnings,
         "gnome": gnome,
         "evdev": evdev,
         "version": __version__,
@@ -244,7 +265,10 @@ def format_diagnostics(data):
             data["configuration"]["path"], data["configuration"]["status"]),
         "GSettings: {0}".format("正常" if data["gsettings"]["available"] else "不可用"),
     ]
-    lines.append("运行能力: {0}".format("就绪" if data.get("ready") else "未就绪"))
+    readiness = "就绪" if data.get("ready") else "未就绪"
+    if data.get('ready') and data.get('warnings'):
+        readiness += '（部分功能不可用）'
+    lines.append("运行能力: {0}".format(readiness))
     lines.extend("能力检查: " + problem for problem in data.get("problems", []))
     if data.get("unsupportedReason"):
         lines.append("不支持原因: {0}".format(data["unsupportedReason"]))
@@ -252,6 +276,16 @@ def format_diagnostics(data):
         device_status = data.get("evdev", {}).get("daemon") or {}
         lines.append("设备输入: {0}".format("运行中" if device_status.get("inputReady") else "未捕获"))
         lines.append("桌面集成: {0}".format("可用" if (data.get("gnome", {}).get("runtime") or {}).get("integrationReady") else "基础手势模式"))
+        ctrl = data.get('evdev', {})
+        if not ctrl.get('ctrlPanelEnabled', device_status.get('ctrlPanelEnabled', True)):
+            ctrl_status = '已关闭'
+        elif ctrl.get('ctrlPanelNotice'):
+            ctrl_status = ctrl['ctrlPanelNotice']
+        elif device_status.get('ctrlPanelReady'):
+            ctrl_status = '可用'
+        else:
+            ctrl_status = device_status.get('ctrlPanelError') or ctrl.get('ctrlPanelError') or '未就绪'
+        lines.append('单击 Ctrl 面板: ' + ctrl_status)
     if data["backend"] == "x11":
         lines.append("X11/XTEST: {0}/{1}".format(
             "已连接" if data["x11"]["connected"] else "未连接",

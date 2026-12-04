@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
-import {createDefaultPanel, expandDesktopExec, panelPage, PANEL_SLOT_COUNT, validPanelTarget} from '../core/panel.js';
+import {createDefaultPanel, expandDesktopExec, panelPage, PANEL_SLOT_COUNT, validPanelTarget, panelItemsEqual, panelSlotSnapshot, movePanelSlot, pastePanelSlot} from '../core/panel.js';
 import {createDefaultConfig, normalizeConfig} from '../core/config.js';
 
 // Exercise the production classes with desktop actors supplied by the fixture.
 // GI imports are deliberately not emulated; native GI storage/parsing has its
 // own gjs test, and the Shell smoke test covers a real compositor.
 function productionClass(relative, name, globals) {
-    const source = readFileSync(new URL(relative, import.meta.url), 'utf8');
+    const url = new URL(relative, import.meta.url);
+    // vm.Script has no module scope. Supply the same resource URL as the module loader.
+    const source = readFileSync(url, 'utf8').replaceAll('import.meta.url', JSON.stringify(url.href));
     const declaration = new RegExp(`export (?:default )?class ${name}\\b`);
     const offset = source.search(declaration);
     assert.notEqual(offset, -1);
@@ -91,6 +93,48 @@ test('non-window surfaces retain focused-window fallback and panel passthrough',
     assert.equal(JSON.parse(instance.BeginGesture()).passthrough, true);
 });
 
+test('Ctrl panel requests toggle and recheck lock, pause, settings and editor state', () => {
+    const {instance, main} = extensionFixture();
+    const settings = {enabled: true, paused: false, 'ctrl-panel-enabled': true};
+    instance._settings = {get_boolean: key => settings[key]};
+    const points = [];
+    instance._panel = {visible: false, toggleAt(x, y) { points.push([x, y]); this.visible = !this.visible; },
+        _itemMenu: {isOpen: false}};
+    instance._gestureOpen = false;
+    assert.equal(instance.TogglePanelFromCtrl(), '{}');
+    assert.deepEqual(points, [[100, 200]]);
+    assert.equal(instance._panel.visible, true);
+    instance.TogglePanelFromCtrl();
+    assert.equal(instance._panel.visible, false, 'A second Ctrl tap must close the panel');
+    assert.equal(points.length, 2);
+    for (const [target, key, value] of [
+        [settings, 'enabled', false], [settings, 'paused', true],
+        [settings, 'ctrl-panel-enabled', false], [main.sessionMode, 'isLocked', true],
+        [main.sessionMode, 'isGreeter', true], [instance, '_gestureOpen', true],
+        [instance._panel, '_editing', true], [instance._panel, '_dragging', true],
+        [instance._panel, '_pressedTile', {}], [instance._panel._itemMenu, 'isOpen', true],
+    ]) {
+        const original = target[key];
+        target[key] = value;
+        instance.TogglePanelFromCtrl();
+        assert.equal(points.length, 2, `Blocked Ctrl request toggled during ${key}`);
+        target[key] = original;
+    }
+    instance.TogglePanelFromCtrl();
+    assert.equal(points.length, 3);
+    assert.equal(instance._panel.visible, true);
+});
+
+test('closing the panel repicks the window underneath its outside-click shield', () => {
+    const {instance, current, shell} = extensionFixture();
+    const target = {get_id: () => 44};
+    let panelOpen = true;
+    shell.stage.get_actor_at_pos = () => panelOpen ? {get_parent: () => null} : {get_meta_window: () => target};
+    instance._panel.close = () => { panelOpen = false; };
+    assert.equal(JSON.parse(instance.BeginGesture()).windowId, 44);
+    assert.equal(shell.display.focus_window, current);
+});
+
 test('closed captured window cancels every window-targeted action', () => {
     for (const type of ['ShortcutAction', 'CopyAction', 'PasteAction', 'WindowAction']) {
         const {instance, calls, current} = extensionFixture();
@@ -125,6 +169,18 @@ test('short click or canceled gesture still clears immediately', () => {
     assert.equal(instance._overlay._points.length, 0);
     assert.equal(instance._overlay._area.visible, false);
     assert.equal(calls.length, 0);
+});
+
+test('hiding the trail preserves action execution and the independent name label', () => {
+    const {instance, calls} = extensionFixture();
+    const overlay = instance._overlay;
+    overlay._settings.get_boolean = key => key !== 'show-path';
+    overlay._area.get_context = () => assert.fail('hidden trail attempted to paint');
+    overlay._repaint();
+    assert.equal(execute(instance, {type: 'CopyAction', name: '复制'}, 22).ok, true);
+    assert.equal(calls.length, 1);
+    assert.equal(overlay._label.visible, true);
+    assert.equal(overlay._label.text, '复制');
 });
 
 test('global shortcut without an original window and non-window command remain supported', () => {
@@ -187,20 +243,24 @@ function panelFixture(application = null, editorFailure = null) {
 function panelInputFixture(area = {x: 0, y: 0, width: 1920, height: 1080}) {
     const previousFocus = {};
     const state = {focus: previousFocus, grabs: 0, order: [], percentage: 100,
-        width: 300, height: 200, reloads: 0, errors: [], generatedPageIds: 0};
+        width: 300, height: 200, reloads: 0, errors: [], generatedPageIds: 0, idle: []};
     const stage = {
+        get_key_focus: () => state.focus,
         set_key_focus: actor => { state.focus = actor; },
         get_event_actor: event => event.target,
     };
     const Panel = productionClass('../shell/panel.js', 'QuickPanel', {
-        panelPage, PANEL_SLOT_COUNT,
-        GLib: {uuid_string_random: () => `generated-${++state.generatedPageIds}`},
+        panelPage, PANEL_SLOT_COUNT, panelItemsEqual, panelSlotSnapshot, movePanelSlot, pastePanelSlot,
+        GLib: {uuid_string_random: () => `generated-${++state.generatedPageIds}`,
+            idle_add: (_priority, callback) => { state.idle.push(callback); return state.idle.length; }},
         Clutter: {EVENT_STOP: 1, EVENT_PROPAGATE: 0,
-            EventType: {BUTTON_PRESS: 'press', KEY_PRESS: 'key', SCROLL: 'scroll'}, KEY_Escape: 'Escape',
+            EventType: {BUTTON_PRESS: 'press', BUTTON_RELEASE: 'release', KEY_PRESS: 'key', SCROLL: 'scroll'}, KEY_Escape: 'Escape',
+            ModifierType: {CONTROL_MASK: 4},
             ScrollDirection: {UP: 'up', DOWN: 'down', LEFT: 'left', RIGHT: 'right', SMOOTH: 'smooth'}},
         Shell: {ActionMode: {POPUP: 'popup'}},
         Mtk: {Rectangle: class { constructor(properties) { Object.assign(this, properties); } }},
-        global: {stage, display: {get_monitor_index_for_rect: () => 0}},
+        global: {stage, display: {get_monitor_index_for_rect: () => 0,
+            get focus_window() { return state.window; }}},
         Main: {
             notifyError: (...args) => state.errors.push(args),
             layoutManager: {getWorkAreaForMonitor: () => area},
@@ -220,6 +280,7 @@ function panelInputFixture(area = {x: 0, y: 0, width: 1920, height: 1080}) {
     });
     const instance = Object.create(Panel.prototype);
     instance.actor = new Actor({visible: false});
+    instance._inputShield = new Actor({visible: false});
     instance.actor.get_preferred_width = () => [state.width, state.width];
     instance.actor.get_preferred_height = () => [state.height, state.height];
     instance._reload = () => {
@@ -248,10 +309,98 @@ function panelPagesFixture() {
     instance._store = {
         load: () => ({config: copy(state.saved)}),
         save: value => { state.saved = copy(value); state.saves++; },
+        update: mutate => {
+            const config = copy(state.saved);
+            const changed = mutate(config) !== false;
+            if (changed) { state.saved = copy(config); state.saves++; }
+            return {config, changed};
+        },
     };
     instance._refreshContents = () => { instance._config = copy(state.saved); };
     return fixture;
 }
+
+test('DND accepts only the captured source and defers refresh until its end idle', () => {
+    const {instance, state} = panelPagesFixture();
+    state.saved.pages[0].slots[0] = {id: 'a', type: 'application', target: '/usr/bin/true'};
+    instance._config = JSON.parse(JSON.stringify(state.saved));
+    const source = {owner: instance, snapshot: panelSlotSnapshot(instance._config, 'page-1', 0)};
+    const target = panelSlotSnapshot(instance._config, 'page-1', 1);
+    instance._dragging = true;
+    instance._dragSource = source;
+    assert.equal(instance._acceptSlotDrop({...source}, target), false);
+    assert.equal(state.saves, 0);
+    const changed = [];
+    instance._refreshContents = () => { instance._dirty = true; if (!instance._dragging) changed.push('refresh'); };
+    assert.equal(instance._acceptSlotDrop(source, target), true);
+    assert.equal(state.saved.pages[0].slots[0], null);
+    assert.equal(state.saved.pages[0].slots[1].id, 'a');
+    assert.deepEqual(changed, []);
+    instance._finishSlotDrag();
+    assert.equal(instance._dragging, true);
+    assert.deepEqual(changed, []);
+    state.idle.shift()();
+    assert.equal(instance._dragging, false);
+    assert.deepEqual(changed, ['refresh']);
+});
+
+test('a failed cut paste keeps its buffer and both saved slots', () => {
+    const {instance, state} = panelPagesFixture();
+    state.saved.pages[0].slots[0] = {id: 'a', type: 'application', target: '/usr/bin/true'};
+    instance._config = JSON.parse(JSON.stringify(state.saved));
+    instance._copySlot(panelSlotSnapshot(instance._config, 'page-1', 0), 'cut');
+    const clip = instance._clipboard;
+    const target = panelSlotSnapshot(instance._config, 'second', 0);
+    instance._store.update = () => { throw new Error('busy'); };
+    instance._requestPaste({}, target);
+    assert.equal(instance._clipboard, clip);
+    assert.equal(state.saved.pages[0].slots[0].id, 'a');
+    assert.equal(state.saved.pages[1].slots[0], null);
+    assert.equal(state.errors.length, 1);
+});
+
+test('delayed page-file refresh keeps an open menu alive and applies after closing', () => {
+    const {instance, state} = panelInputFixture();
+    instance.actor.visible = true;
+    instance._anchor = [400, 300];
+    let onState, connects = 0;
+    instance._itemMenu = {isOpen: true, connect: (_signal, callback) => { onState = callback; connects++; }};
+    instance._refreshContents();
+    instance._refreshContents();
+    assert.equal(state.reloads, 0);
+    assert.equal(instance._dirty, true);
+    assert.equal(connects, 1);
+    instance._itemMenu.isOpen = false;
+    onState(instance._itemMenu, false);
+    state.idle.shift()();
+    assert.equal(state.reloads, 1);
+    assert.equal(instance._dirty, false);
+});
+
+test('direct page selection uses stable IDs and respects editing, menu and drag guards', () => {
+    const {instance, state} = panelPagesFixture();
+    instance._expanded = true;
+    instance._selectPage('second');
+    assert.equal(state.saved.activePageId, 'second');
+    assert.equal(instance._expanded, true);
+    const saved = state.saves;
+    instance._selectPage('second');
+    assert.equal(state.saves, saved);
+    for (const flag of ['_editing', '_dragging']) {
+        instance[flag] = true;
+        instance._selectPage('page-1');
+        assert.equal(state.saved.activePageId, 'second');
+        instance[flag] = false;
+    }
+    instance._itemMenu.isOpen = true;
+    instance._selectPage('page-1');
+    assert.equal(state.saved.activePageId, 'second');
+    instance._itemMenu.isOpen = false;
+    state.saved.pages = state.saved.pages.filter(page => page.id !== 'page-1');
+    instance._selectPage('page-1');
+    assert.equal(state.saved.activePageId, 'second');
+    assert.equal(state.errors.length, 1);
+});
 
 test('panel navigation persists page selection, preserves expansion and does not wrap', () => {
     const {instance, state} = panelPagesFixture();
@@ -388,7 +537,7 @@ test('panel preserves the current expansion during live settings and content ref
     instance.showAt(600, 400);
     instance._refreshContents();
     assert.equal(instance._expanded, false);
-    assert.equal(state.grabs, 1);
+    assert.equal(state.grabs, 0);
     instance.close();
     instance.showAt(600, 400);
     assert.equal(instance._expanded, true);
@@ -396,7 +545,7 @@ test('panel preserves the current expansion during live settings and content ref
     instance.showAt(600, 400);
     instance._refreshContents();
     assert.equal(instance._expanded, true);
-    assert.equal(state.grabs, 1);
+    assert.equal(state.grabs, 0);
     instance.close();
 });
 
@@ -408,7 +557,7 @@ test('panel scale changes the whole surface proportionally without leaving the w
         assert.deepEqual(instance.actor.scale, [percentage / 100, percentage / 100]);
         assert.ok(instance.actor.position[0] + 300 * instance.actor.scale[0] <= 1920);
         assert.ok(instance.actor.position[1] + 200 * instance.actor.scale[1] <= 1080);
-        assert.equal(state.grabs, 1);
+        assert.equal(state.grabs, 0);
     }
     instance.close();
     const small = panelInputFixture({x: 30, y: 40, width: 120, height: 70});
@@ -422,19 +571,69 @@ test('panel scale changes the whole surface proportionally without leaving the w
     small.instance.close();
 });
 
-test('panel keeps one modal grab across layout updates and restores focus after child menu closes', () => {
+test('panel preserves desktop shortcut mode and restores focus without a modal grab', () => {
     const {instance, state, previousFocus} = panelInputFixture();
     instance.showAt(600, 400);
     instance.showAt(600, 400);
-    assert.equal(state.grabs, 1);
+    assert.equal(state.grabs, 0);
+    assert.equal(instance._inputShield.visible, true);
     assert.equal(state.focus, instance.actor);
     instance.close();
     assert.equal(state.grabs, 0);
     assert.equal(state.focus, previousFocus);
-    assert.deepEqual(state.order, ['menu', 'panel']);
+    assert.deepEqual(state.order, ['menu']);
+    assert.equal(instance._inputShield.visible, false);
     instance.close();
     assert.equal(state.grabs, 0);
     assert.equal(state.focus, previousFocus);
+});
+
+test('closing the panel preserves keyboard focus already taken by another window', () => {
+    const {instance, state} = panelInputFixture();
+    instance.showAt(600, 400);
+    const externalFocus = {};
+    state.focus = externalFocus;
+    instance.close();
+    assert.equal(state.focus, externalFocus);
+    assert.equal(instance._inputShield.visible, false);
+});
+
+test('screenshot overlay gets keyboard focus while the panel stays capturable', () => {
+    const {instance, state} = panelInputFixture();
+    const previousWindow = {is_override_redirect: () => false};
+    state.window = previousWindow;
+    instance.showAt(600, 400);
+    state.window = {is_override_redirect: () => true};
+    instance._onWindowFocusChanged();
+    assert.equal(instance.visible, true);
+    assert.equal(state.focus, null);
+    instance._refreshContents();
+    assert.equal(state.focus, null);
+    state.window = previousWindow;
+    instance._onWindowFocusChanged();
+    assert.equal(instance.visible, true);
+    assert.equal(state.focus, instance.actor);
+    state.window = {is_override_redirect: () => false};
+    state.focus = null;
+    instance._onWindowFocusChanged();
+    assert.equal(instance.visible, false);
+    assert.equal(state.focus, null);
+});
+
+test('configuration refresh waits for a pressed tile to release before rebuilding', () => {
+    const {instance, state} = panelInputFixture();
+    instance.showAt(600, 400);
+    const tile = {};
+    instance._pressedTile = tile;
+    instance._refreshContents();
+    assert.equal(state.reloads, 0);
+    assert.equal(instance._pressedTile, tile);
+    instance._onCapturedEvent({type: () => 'release', get_button: () => 1});
+    assert.equal(state.reloads, 0);
+    state.idle.shift()();
+    assert.equal(instance._pressedTile, null);
+    assert.equal(state.reloads, 1);
+    instance.close();
 });
 
 test('visible content growth refits the popup without another grab and hidden updates stay hidden', () => {
@@ -444,7 +643,6 @@ test('visible content growth refits the popup without another grab and hidden up
     state.height = 120;
     state.percentage = 200;
     instance.showAt(519, 529);
-    const originalGrab = instance._grab;
     assert.deepEqual(instance.actor.scale, [2, 2]);
     // The file monitor's refresh now reveals four rows instead of one.
     state.pendingHeight = 700;
@@ -456,8 +654,7 @@ test('visible content growth refits the popup without another grab and hidden up
     assert.ok(x >= area.x && y >= area.y &&
         x + state.width * sx <= area.x + area.width &&
         y + state.height * sy <= area.y + area.height);
-    assert.equal(instance._grab, originalGrab);
-    assert.equal(state.grabs, 1);
+    assert.equal(state.grabs, 0);
     assert.equal(state.percentage, 200);
     instance.close();
     state.pendingHeight = 300;
@@ -495,7 +692,7 @@ test('panel input accepts its menu and dismisses outside clicks or Escape regard
 });
 
 test('panel editor passes every item type and reports a child process failure', () => {
-    for (const type of ['application', 'file', 'folder', 'url']) {
+    for (const type of ['application', 'file', 'folder', 'url', 'command']) {
         for (const failure of [null, new Error('Editor exited with status 1')]) {
             const {instance, launched, errors} = panelFixture(null, failure);
             let closed = false;

@@ -9,6 +9,7 @@ DEFAULTS = {
     "minimize-to-tray": True,
     "trigger-buttons": ["right"],
     "middle-panel-enabled": True,
+    "ctrl-panel-enabled": True,
     "panel-default-expanded": False,
     "panel-skin": "system",
     "panel-scale": 100,
@@ -20,6 +21,7 @@ DEFAULTS = {
     "path-width": 4.0,
     "fade-duration": 300,
     "show-command-name": True,
+    "show-path": True,
     "config-revision": 0,
 }
 
@@ -73,13 +75,14 @@ class Settings(object):
             "enabled": "b", "paused": "b", "autostart-enabled": "b",
             "minimize-to-tray": "b", "trigger-buttons": "as",
             "middle-panel-enabled": "b",
+            "ctrl-panel-enabled": "b",
             "panel-default-expanded": "b",
             "panel-skin": "s",
             "panel-scale": "i",
             "direction-mode": "i", "start-threshold": "i",
             "segment-threshold": "i", "path-color": "s",
             "invalid-path-color": "s", "path-width": "d",
-            "fade-duration": "i", "show-command-name": "b",
+            "fade-duration": "i", "show-command-name": "b", "show-path": "b",
             "config-revision": "u",
         }
         changed = self._settings.set_value(key, GLib.Variant(signatures[key], value))

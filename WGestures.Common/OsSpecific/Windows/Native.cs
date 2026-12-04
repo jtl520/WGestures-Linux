@@ -31,25 +31,37 @@ namespace WGestures.Common.OsSpecific.Windows
         /// <returns></returns>
         public static IntPtr SetMouseHook(LowLevelMouseHookProc proc)
         {
+            int error;
+            return SetMouseHook(proc, out error);
+        }
+
+        public static IntPtr SetMouseHook(LowLevelMouseHookProc proc, out int error)
+        {
             using (var curProcess = Process.GetCurrentProcess())
             using (var curModule = curProcess.MainModule)
             {
-                return SetWindowsHookEx(WH_MOUSE_LL, proc, 
-                    GetModuleHandle(curModule.ModuleName), 0);
+                var hook = SetWindowsHookEx(WH_MOUSE_LL, proc, GetModuleHandle(curModule.ModuleName), 0);
+                error = hook == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
+                return hook;
             }
         }
 
         public static IntPtr SetKeyboardHook(LowLevelKeyboardHookProc proc)
         {
+            int error;
+            return SetKeyboardHook(proc, out error);
+        }
+
+        public static IntPtr SetKeyboardHook(LowLevelKeyboardHookProc proc, out int error)
+        {
             using (var curProcess = Process.GetCurrentProcess())
             using (var curModule = curProcess.MainModule)
             {
-                return SetWindowsHookEx(WH_KEYBOARD_LL, proc,
-                    GetModuleHandle(curModule.ModuleName), 0);
+                var hook = SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(curModule.ModuleName), 0);
+                error = hook == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
+                return hook;
             }
         }
-
-        
 
         [StructLayout(LayoutKind.Sequential)]
         public struct KBDLLHOOKSTRUCT
@@ -806,7 +818,7 @@ namespace WGestures.Common.OsSpecific.Windows
             IntPtr hMod,
             uint dwThreadId);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardHookProc callback, IntPtr hInstance, uint threadId);
 
 

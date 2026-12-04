@@ -44,21 +44,20 @@ const titles = {general: '常规', gestures: '手势', profiles: '应用配置',
 const dirs = ['up', 'up-right', 'right', 'down-right', 'down', 'down-left', 'left', 'up-left'];
 const arrows = ['↑', '↗', '→', '↘', '↓', '↙', '←', '↖'];
 const buttons = {right: '右键', x1: 'X1', x2: 'X2', middle: '中键'};
-const actionNames = {ShortcutAction: '快捷键', CopyAction: '复制', PasteAction: '粘贴', WindowAction: '窗口控制', CommandAction: 'Shell 命令', LaunchAction: '打开文件、应用或网址', PauseAction: '暂停手势', NoopAction: '空操作', CmdAction: 'Windows 命令', TextAction: '输入文本', ScriptAction: 'Lua 脚本', SearchAction: '网页搜索', TaskSwitcherAction: '任务切换', VolumeAction: '音量控制', KeySequenceAction: '按键序列', NativeAction: '保留现有动作'};
+const actionNames = {ShortcutAction: '快捷键', CopyAction: '复制', PasteAction: '粘贴', WindowAction: '窗口控制', CommandAction: '运行命令', LaunchAction: '打开文件、应用或网址', PauseAction: '暂停手势', NoopAction: '空操作', CmdAction: '运行命令', TextAction: '输入文本', ScriptAction: 'Lua 脚本', SearchAction: '网页搜索', TaskSwitcherAction: '任务切换', VolumeAction: '音量控制', KeySequenceAction: '按键序列', NativeAction: '保留现有动作'};
 const operations = {'toggle-maximized': '最大化 / 恢复', minimize: '最小化', close: '关闭', 'toggle-fullscreen': '全屏 / 恢复', 'toggle-above': '置顶 / 取消置顶', 'dock-left': '靠左停靠', 'dock-right': '靠右停靠'};
-const matcherNames = {wmClass: 'WM Class（窗口类）', desktopId: 'Desktop ID（桌面应用标识）', gtkApplicationId: 'GTK Application ID（应用标识）', sandboxedAppId: 'Snap / Flatpak ID（应用标识）', executable: '程序路径'};
 const settingGroups = [
     ['运行与启动', [
-        ['enabled', '启用鼠标手势', 'switch'], ['paused', '暂停手势', 'switch'],
+        ['paused', '暂停手势', 'switch'],
         ['autostart-enabled', '登录后自动启动', 'switch'], ['minimize-to-tray', '最小化到托盘', 'switch', '关闭设置窗口后，手势仍在后台运行。'],
     ]],
     ['触发与识别', [
         ['trigger-buttons', '手势触发按钮', 'buttons'],
         ['direction-mode', '方向模式', 'mode'], ['start-threshold', '起始移动阈值', 'number', '', 2, 100, 1, 'px'],
-        ['segment-threshold', '方向采样距离', 'number', '', 2, 200, 1, 'px'],
     ]],
-    ['中键快捷面板', [
-        ['middle-panel-enabled', '启用面板', 'switch'],
+    ['快捷面板', [
+        ['middle-panel-enabled', '中键打开面板', 'switch'],
+        ['ctrl-panel-enabled', '单击 Ctrl 切换面板', 'switch', '按一次显示，再按一次关闭；组合键不触发。'],
         ['panel-default-expanded', '默认状态', 'expansion', '每次打开面板时应用。'],
         ['panel-skin', '面板皮肤', 'skin'],
         ['panel-scale', '面板缩放', 'scale', '', 50, 200, 1],
@@ -68,14 +67,6 @@ const settingGroups = [
         ['path-width', '轨迹宽度', 'number', '', 1, 24, .5, 'px'],
         ['fade-duration', '淡出时间', 'number', '', 0, 3000, 50, 'ms'],
         ['show-command-name', '显示手势名称', 'switch'], ['show-path', '显示手势轨迹', 'switch'],
-    ]],
-    ['识别行为', [
-        ['pause-shortcut', '暂停 / 恢复快捷键', 'text'], ['win-key-gesturing', 'Win 键手势', 'switch'],
-        ['x-path-color', '侧键轨迹颜色', 'color'],
-        ['hot-corners-enabled', '启用触发角', 'switch'], ['edge-gestures-enabled', '启用摩擦边缘', 'switch'],
-        ['disable-fullscreen', '全屏时停用手势', 'switch'], ['prefer-cursor-window', '作用于鼠标所在窗口', 'switch'],
-        ['initial-timeout-enabled', '启用起始停留超时', 'switch'], ['initial-timeout', '起始停留超时', 'number', '', 50, 5000, 50, 'ms'],
-        ['stay-timeout-enabled', '启用手势停留超时', 'switch'], ['stay-timeout', '手势停留超时', 'number', '', 50, 5000, 50, 'ms'],
     ]],
 ];
 function toast(message) {
@@ -89,6 +80,8 @@ function setState(value) {
     $('#runtime-status').textContent = running ? '手势已启用' : '手势已暂停';
     $('#runtime-status').className = 'status' + (running ? ' running' : '');
     $('#version').textContent = state.platform + ' · ' + state.version;
+    const ctrlHint = $('[data-setting="ctrl-panel-enabled"] .setting-description');
+    if (ctrlHint) ctrlHint.textContent = state.capabilities.ctrlPanelNotice || '按一次显示，再按一次关闭；组合键不触发。';
 }
 async function mutate(method, params, redraw = true) {
     if (busy) throw new Error('请等待当前操作完成。');
@@ -127,11 +120,9 @@ function field(label, node) { return el('label', {class: 'field'}, [el('span', {
 function section(title, rows) { return el('section', {class: 'section'}, [el('h2', {class: 'section-title', text: title}), el('div', {class: 'card'}, rows)]); }
 function settingRow(spec) {
     const [key, label, type, description, min, max, step, unit] = spec;
-    const value = state.settings[key];
-    if (!Object.prototype.hasOwnProperty.call(state.settings, key)) {
-        const control = type === 'switch' ? el('input', {type: 'checkbox', disabled: '', 'aria-label': label}) : el('input', {type: 'text', value: '', disabled: '', 'aria-label': label});
-        return el('div', {class: 'setting-row'}, [el('div', {}, [el('div', {class: 'setting-label', text: label}), el('div', {class: 'setting-description', text: '当前系统不支持'})]), el('div', {class: 'control'}, [control])]);
-    }
+    const hint = key === 'ctrl-panel-enabled' && state.capabilities.ctrlPanelNotice
+        ? state.capabilities.ctrlPanelNotice : description;
+    const value = key === 'paused' && state.settings.enabled === false ? true : state.settings[key];
     const change = async (next, node) => {
         node.disabled = true;
         try { await mutate('setting', {key, value: next}, false); }
@@ -189,19 +180,15 @@ function settingRow(spec) {
     }
     const box = el('div', {class: 'control'}, [control]);
     if (unit) box.appendChild(el('span', {class: 'unit', text: unit}));
-    return el('div', {class: 'setting-row'}, [el('div', {}, [el('div', {class: 'setting-label', text: label}), ...(description ? [el('div', {class: 'setting-description', text: description})] : [])]), box]);
+    return el('div', {class: 'setting-row', 'data-setting': key}, [el('div', {}, [el('div', {class: 'setting-label', text: label}), ...(hint ? [el('div', {class: 'setting-description', text: hint})] : [])]), box]);
 }
 function renderGeneral(root) {
     settingGroups.forEach(([name, specs]) => {
-        const rows = specs.map(settingRow);
+        const rows = specs
+            .filter(([key]) => Object.prototype.hasOwnProperty.call(state.settings, key))
+            .map(settingRow);
         if (rows.length) root.appendChild(section(name, rows));
     });
-    if (state.capabilities.screenActions) {
-        const names = ['左下角', '左上角', '右上角', '右下角', '左边缘', '上边缘', '右边缘', '下边缘'];
-        root.appendChild(section('触发角与摩擦边缘', (state.screenActions || []).map((action, index) =>
-            el('div', {class: 'setting-row'}, [el('div', {}, [el('div', {class: 'setting-label', text: names[index]}), el('div', {class: 'setting-description', text: actionLabel(action)})]),
-                button('编辑', () => { const editor = actionEditor(action); showDialog(names[index], editor.nodes, async () => mutate('screenActionSave', {index, action: editor.value()})); })]))));
-    }
 }
 function accelerator(value) { return (value || '').replace(/<Control>/gi, 'Ctrl+').replace(/<Super>/gi, 'Win+').replace(/<([^>]+)>/g, '$1+').replace(/Return$/, 'Enter'); }
 function actionLabel(action) {
@@ -256,51 +243,60 @@ function showDialog(title,body,submit,saveText='保存') {
 }
 function closeDialog(){if(busy)return;$('#modal').hidden=true;document.querySelector('main').removeAttribute('inert');$('.sidebar').removeAttribute('inert');if(lastFocus&&lastFocus.isConnected)lastFocus.focus();}
 function confirmDialog(title,text,callback){showDialog(title,[el('p',{text})],async()=>{await callback();},'确认');}
+const sharedActions = ['ShortcutAction', 'CopyAction', 'PasteAction', 'WindowAction',
+    'CommandAction', 'LaunchAction', 'PauseAction', 'NoopAction'];
+const sharedWindowOperations = ['toggle-maximized', 'minimize', 'close', 'toggle-fullscreen', 'toggle-above'];
+
 function actionEditor(action) {
     const original = action || {type: 'ShortcutAction'};
-    const available = state.capabilities.actions.slice();
-    if (!available.includes(original.type)) available.push(original.type);
-    const type = select(available.map(key => [key, actionNames[key] || key]), original.type);
+    const originalType = original.type === 'CmdAction' ? 'CommandAction' : original.type;
+    const keepExisting = !sharedActions.includes(originalType)
+        || (originalType === 'WindowAction' && !sharedWindowOperations.includes(original.operation));
+    const choices = sharedActions.map(key => [key, actionNames[key]]);
+    if (keepExisting) choices.push(['existing', '保留现有动作']);
+    const type = select(choices, keepExisting ? 'existing' : originalType);
     type.setAttribute('aria-label', '动作类型');
-    const box = el('div'); let fields = {};
+    const box = el('div');
+    let input, key, initialValue;
     function renderFields() {
-        box.replaceChildren(); fields = {};
-        const value = type.value === original.type ? original : {};
-        function input(key, label, kind = 'text', fallback = '', options) {
-            const node = kind === 'select' ? select(options, value[key] ?? fallback) : el(kind === 'textarea' ? 'textarea' : 'input', {type: kind, 'aria-label': label});
-            if (kind === 'checkbox') node.checked = value[key] ?? fallback;
-            else if (kind !== 'select') node.value = kind === 'keys' ? (value[key] || []).join(', ') : value[key] ?? fallback;
-            if (kind === 'number') { node.min = '1'; node.max = '100'; node.step = '1'; }
-            if (kind === 'keys') { node.type = 'text'; node.placeholder = '17, 67'; }
-            if (key === 'accelerator') node.value = accelerator(node.value);
-            fields[key] = {node, kind};
-            box.appendChild(kind === 'checkbox' ? el('label', {class: 'toggle-line'}, [node, el('span', {text: label})]) : field(label, node));
+        box.replaceChildren();
+        input = null;
+        const value = type.value === originalType && !keepExisting ? original : {};
+        let label;
+        switch (type.value) {
+            case 'ShortcutAction':
+                key = 'accelerator'; label = '快捷键';
+                input = el('input', {value: accelerator(value.accelerator)});
+                break;
+            case 'WindowAction':
+                key = 'operation'; label = '窗口动作';
+                input = select(sharedWindowOperations.map(op => [op, operations[op]]), value.operation || 'toggle-maximized');
+                break;
+            case 'LaunchAction':
+                key = 'target'; label = '目标';
+                input = el('input', {value: value.target || ''});
+                break;
+            case 'CommandAction':
+                key = 'command'; label = '命令';
+                input = el('textarea');
+                input.value = value.command || '';
+                break;
+            default:
+                return;
         }
-        if (type.value === 'ShortcutAction') input('accelerator', '快捷键');
-        else if (type.value === 'WindowAction') input('operation', '窗口动作', 'select', 'toggle-maximized', state.capabilities.operations.map(op => [op, operations[op]]));
-        else if (type.value === 'LaunchAction') input('target', '目标');
-        else if (type.value === 'CommandAction' || type.value === 'TextAction') input('command', '内容', 'textarea');
-        else if (type.value === 'CmdAction') { input('command', '命令', 'textarea'); input('showWindow', '显示命令窗口', 'checkbox', true); input('autoSetWorkingDir', '使用目标窗口的工作目录', 'checkbox', true); }
-        else if (type.value === 'ScriptAction') {
-            input('command', 'Lua 脚本', 'textarea'); input('initScript', '初始化脚本', 'textarea'); input('handleModifiers', '处理附加按钮', 'checkbox', false);
-            input('gestureRecognizedScript', '识别时脚本', 'textarea'); input('modifierTriggeredScript', '附加按钮触发时脚本', 'textarea'); input('gestureEndedScript', '结束时脚本', 'textarea');
-        } else if (type.value === 'SearchAction') { input('name', '搜索引擎名称'); input('url', '搜索网址'); input('browser', '浏览器路径'); }
-        else if (type.value === 'VolumeAction') input('delta', '音量步数', 'number', 1);
-        else if (type.value === 'KeySequenceAction') { input('modifiers', '修饰键键码', 'keys'); input('keys', '按键键码', 'keys'); }
-        else if (type.value === 'NativeAction') box.appendChild(el('p', {class: 'note', text: original.summary || '保留现有动作，可更改名称和触发方式，或选择其他动作。'}));
+        initialValue = input.value;
+        box.appendChild(field(label, input));
     }
-    type.addEventListener('change', renderFields); renderFields();
+    type.addEventListener('change', renderFields);
+    renderFields();
     return {nodes: [field('动作类型', type), box], value() {
-        const result = {type: type.value};
-        for (const [key, {node, kind}] of Object.entries(fields)) {
-            if (kind === 'checkbox') result[key] = node.checked;
-            else if (kind === 'number') { if (!node.checkValidity()) throw new Error('请输入有效的音量步数。'); result[key] = Number(node.value); }
-            else if (kind === 'keys') {
-                const parts = node.value.trim() ? node.value.trim().split(/[\s,，]+/) : [];
-                if (parts.some(part => !/^\d+$/.test(part) || Number(part) < 1 || Number(part) > 255) || parts.length > 32) throw new Error('键码应为 1–255 的整数，以逗号分隔。');
-                result[key] = parts.map(Number);
-            } else result[key] = node.value;
-        }
+        if (type.value === 'existing') return original;
+        const sameType = type.value === originalType && !keepExisting;
+        if (action && sameType && (!input || input.value === initialValue)) return original;
+        const nativeType = type.value === 'CommandAction' && state.capabilities.actions.includes('CmdAction')
+            ? 'CmdAction' : type.value;
+        const result = sameType ? {...original} : {type: nativeType};
+        if (input) result[key] = input.value;
         return result;
     }};
 }
@@ -311,7 +307,7 @@ function editGesture(gesture) {
     const result=el('div',{class:'direction-result','aria-live':'polite'});
     const draw=el('canvas',{class:'draw-pad',width:'900',height:'260','aria-label':'用左键绘制手势，也可以使用下方方向按钮'});
     const context=draw.getContext('2d'); let points=[], drawing=false;
-    function updateDirections(){result.textContent=directionValues.map(d=>arrows[dirs.indexOf(d)]).join(' ')||'请选择或绘制方向';}
+    function updateDirections(){result.textContent=directionValues.map(d=>arrows[dirs.indexOf(d)]).join(' ')||(gesture?.modifier?'仅附加按钮':'请选择或绘制方向');}
     function point(event){const rect=draw.getBoundingClientRect();return[(event.clientX-rect.left)*900/rect.width,(event.clientY-rect.top)*260/rect.height];}
     draw.addEventListener('pointerdown',event=>{if(event.button!==0)return;drawing=true;points=[point(event)];context.clearRect(0,0,900,260);draw.setPointerCapture(event.pointerId);});
     draw.addEventListener('pointermove',event=>{if(!drawing)return;const p=point(event),last=points[points.length-1];context.strokeStyle=state.settings['path-color']||'#21834c';context.lineWidth=6;context.lineCap='round';context.beginPath();context.moveTo(...last);context.lineTo(...p);context.stroke();points.push(p);});
@@ -321,23 +317,9 @@ function editGesture(gesture) {
     dirs.forEach((d,i)=>{if(state.settings['direction-mode']===4&&i%2)return;tools.appendChild(button(arrows[i],()=>{if(directionValues.length<32)directionValues.push(d);updateDirections();}));});
     tools.appendChild(button('清空',()=>{directionValues=[];updateDirections();context.clearRect(0,0,900,260);},'clear'));updateDirections();
     const editor = actionEditor(gesture?.action);
-    const modifierFields = [];
-    let modifier = gesture?.modifier || 0, executeOnModifier = !!gesture?.executeOnModifier;
-    if (state.capabilities.gestureModifiers) {
-        const checks = el('div', {class: 'check-group'});
-        [[1, '滚轮上'], [2, '滚轮下'], [4, '中键'], [8, '左键'], [16, '右键'], [32, 'X1'], [64, 'X2']].forEach(([bit, label]) => {
-            const node = el('input', {type: 'checkbox'}); node.checked = !!(modifier & bit);
-            node.addEventListener('change', () => { modifier = node.checked ? modifier | bit : modifier & ~bit; });
-            checks.appendChild(el('label', {}, [node, el('span', {text: label})]));
-        });
-        const repeated = el('input', {type: 'checkbox'}); repeated.checked = executeOnModifier;
-        repeated.addEventListener('change', () => { executeOnModifier = repeated.checked; });
-        modifierFields.push(field('附加按钮', checks), el('label', {class: 'toggle-line'}, [repeated, el('span', {text: '每次附加按钮触发时执行'})]));
-    }
-    showDialog(gesture?'编辑手势':'添加手势',[field('名称',name),field('触发按钮',trigger),field('方向',result),el('div',{class:'secondary-text',text:'左键绘制手势，或点击方向按钮。'}),draw,tools,...modifierFields,...editor.nodes],async()=>{
-        if(!directionValues.length&&!modifier)throw new Error('请选择或绘制手势方向。');
+    showDialog(gesture?'编辑手势':'添加手势',[field('名称',name),field('触发按钮',trigger),field('方向',result),el('div',{class:'secondary-text',text:'左键绘制手势，或点击方向按钮。'}),draw,tools,...editor.nodes],async()=>{
+        if(!directionValues.length && !gesture?.modifier)throw new Error('请选择或绘制手势方向。');
         const parameters = {profileId,id:gesture?gesture.id:null,name:name.value.trim(),button:trigger.value,directions:directionValues,action:editor.value()};
-        if(state.capabilities.gestureModifiers) Object.assign(parameters,{modifier,executeOnModifier});
         await mutate('gestureSave',parameters);
     });
 }
@@ -349,7 +331,7 @@ function renderProfiles(root){
         const actions=el('div',{class:'item-actions'});
         if(state.capabilities.reorder){const up=itemAction('上移 '+p.name,'↑',()=>mutate('profileMove',{id:p.id,delta:-1}));up.disabled=index===0;const down=itemAction('下移 '+p.name,'↓',()=>mutate('profileMove',{id:p.id,delta:1}));down.disabled=index===all.length-1;actions.append(up,down);}
         actions.append(button('编辑',()=>editProfile(p)),itemAction('删除 '+p.name,'×',()=>confirmDialog('删除应用配置','删除“'+p.name+'”及其手势？',()=>mutate('profileDelete',{id:p.id}))));
-        list.appendChild(el('article',{class:'gesture-item'},[el('div',{class:'profile-icon',text:'▦','aria-hidden':'true'}),el('div',{class:'item-main'},[el('div',{class:'item-title',text:p.name}),el('div',{class:'item-detail',text:(p.enabled?'已启用':'已停用')+' · '+p.gestures.length+' 个手势'+(p.inheritGlobal?' · 继承全局':'')}),el('div',{class:'item-detail',text:(p.matchers||[]).map(m=>m.value).join(' · ')||p.legacyExecutablePath||'未绑定应用'})]),actions]));
+        list.appendChild(el('article',{class:'gesture-item'},[el('div',{class:'profile-icon',text:'▦','aria-hidden':'true'}),el('div',{class:'item-main'},[el('div',{class:'item-title',text:p.name}),el('div',{class:'item-detail',text:(p.enabled?'已启用':'已停用')+' · '+p.gestures.length+' 个手势'+(p.inheritGlobal?' · 继承全局':'')}),el('div',{class:'item-detail',text:[...new Set((p.matchers||[]).map(m=>m.value))].join(' · ')||p.legacyExecutablePath||'未绑定应用'})]),actions]));
     });
     if(!list.children.length)list.appendChild(el('div',{class:'empty',text:'为指定应用设置独立手势。'}));
 }
@@ -358,18 +340,52 @@ function editProfile(profile){
     const enabled=el('input',{type:'checkbox'});enabled.checked=!profile||profile.enabled;
     const inherit=el('input',{type:'checkbox'});inherit.checked=!profile||profile.inheritGlobal;
     const fields=[field('名称',name),el('label',{class:'toggle-line'},[enabled,el('span',{text:'启用此应用配置'})]),el('label',{class:'toggle-line'},[inherit,el('span',{text:'继承全局手势'})])];
-    const inputs={};state.capabilities.matchers.forEach(key=>{const found=profile&&(profile.matchers||[]).find(m=>m.type===key);const input=el('input',{value:found?found.value:'',placeholder:key==='executable'?'C:\\Program Files\\…':'可留空'});inputs[key]=input;fields.push(field(matcherNames[key],input));});
-    showDialog(profile?'编辑应用配置':'添加应用配置',fields,async()=>{const matchers=Object.entries(inputs).filter(([,n])=>n.value.trim()).map(([type,n])=>({type,value:n.value.trim()}));if(!matchers.length)throw new Error('请填写至少一个应用匹配条件。');await mutate('profileSave',{id:profile?profile.id:null,name:name.value.trim(),enabled:enabled.checked,inheritGlobal:inherit.checked,matchers});});
+    const types = state.capabilities.matchers;
+    const existing = profile?.matchers || [];
+    const rules = el('textarea', {rows: 3, 'aria-label': '应用匹配', placeholder: '程序完整路径或应用标识',
+        title: 'Windows 填写一个 .exe 完整路径。Linux 每行填写一个应用标识，也可以用 wmClass=、desktopId=、gtkApplicationId= 或 sandboxedAppId= 限定匹配类型。'});
+    rules.value = formatApplicationRules(existing, types);
+    fields.push(field('应用匹配', rules));
+    showDialog(profile ? '编辑应用配置' : '添加应用配置', fields, async () => {
+        const matchers = rules.value === formatApplicationRules(existing, types)
+            ? existing : readApplicationRules(rules.value, types);
+        if (!matchers.length && !(profile?.legacyExecutablePath && !existing.length))
+            throw new Error('请填写应用匹配条件。');
+        await mutate('profileSave', {id: profile?.id || null, name: name.value.trim(),
+            enabled: enabled.checked, inheritGlobal: inherit.checked, matchers});
+    });
+}
+
+function formatApplicationRules(matchers, types) {
+    if (types.length === 1) return matchers.map(rule => rule.value).join('\n');
+    const values = [...new Set(matchers.map(rule => rule.value))];
+    return values.map(value => {
+        const matches = matchers.filter(rule => rule.value === value);
+        if (types.every(type => matches.some(rule => rule.type === type))) return value;
+        return matches.map(rule => rule.type + '=' + value).join('\n');
+    }).join('\n');
+}
+
+function readApplicationRules(text, types) {
+    const rules = [];
+    for (const line of text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)) {
+        const type = types.find(type => line.startsWith(type + '='));
+        const value = type ? line.slice(type.length + 1).trim() : line;
+        if (!value) throw new Error('应用匹配条件不能为空。');
+        for (const kind of type ? [type] : types)
+            rules.push({type: kind, value});
+    }
+    return rules;
 }
 function renderBackup(root){
     root.appendChild(section('配置迁移',[
         el('div',{class:'setting-row'},[el('div',{},[el('div',{class:'setting-label',text:'导出跨平台配置'}),el('div',{class:'setting-description',text:'保存当前所选应用的手势为 .cgestures。'})]),button('导出…',async()=>{const result=await rpc('export',{profileId});if(result&&result.message)report('导出结果',result.message);})]),
         el('div',{class:'setting-row'},[el('div',{},[el('div',{class:'setting-label',text:'导入配置'}),el('div',{class:'setting-description',text:'预览兼容性后合并；同名触发手势由导入内容替换。'})]),button('选择文件…',async()=>{const result=await rpc('importPreview');if(!result)return;showDialog('导入预览',[el('div',{class:'report',text:result.message})],async()=>{await mutate('importApply',{token:result.token});},'合并导入');})]),
     ]));
-    root.appendChild(el('p',{class:'note',text:'当前导出范围：'+currentProfile().name+'。中键面板配置独立保存。'}));
+    root.appendChild(el('p',{class:'note',text:'当前导出范围：'+currentProfile().name+'。'}));
     if(state.capabilities.fullBackup)root.appendChild(section('完整备份',[
-        el('div',{class:'setting-row'},[el('div',{},[el('div',{class:'setting-label',text:'导出完整配置'}),el('div',{class:'setting-description',text:'保存常规设置及全部 Windows 手势为 .wgb。'})]),button('导出…',async()=>{const result=await rpc('fullExport');if(result?.message)report('导出结果',result.message);})]),
-        el('div',{class:'setting-row'},[el('div',{},[el('div',{class:'setting-label',text:'恢复完整备份'}),el('div',{class:'setting-description',text:'恢复设置并合并手势，相同触发手势由备份替换。'})]),button('选择文件…',async()=>{const result=await rpc('fullImportPreview');if(!result)return;showDialog('恢复预览',[el('div',{class:'report',text:result.message})],async()=>{await mutate('fullImportApply',{token:result.token});},'恢复');})])
+        el('div',{class:'setting-row'},[el('div',{},[el('div',{class:'setting-label',text:'导出完整配置'}),el('div',{class:'setting-description',text:'保存当前系统的常规设置、全部手势和快捷面板。'})]),button('导出…',async()=>{const result=await rpc('fullExport');if(result?.message)report('导出结果',result.message);})]),
+        el('div',{class:'setting-row'},[el('div',{},[el('div',{class:'setting-label',text:'恢复完整备份'}),el('div',{class:'setting-description',text:'选择本系统的备份，预览后恢复。'})]),button('选择文件…',async()=>{const result=await rpc('fullImportPreview');if(!result)return;showDialog('恢复预览',[el('div',{class:'report',text:result.message})],async()=>{await mutate('fullImportApply',{token:result.token});},'恢复');})])
     ]));
     root.appendChild(section('恢复',[el('div',{class:'setting-row'},[el('div',{},[el('div',{class:'setting-label',text:'恢复默认手势'}),el('div',{class:'setting-description',text:'替换全局手势和应用配置，常规设置不变。'})]),button('恢复默认值',()=>confirmDialog('恢复默认手势','当前手势和应用配置将被默认配置替换。建议先导出需要保留的配置。',()=>mutate('reset',{})),'danger')])]));
 }
@@ -390,8 +406,9 @@ window.addEventListener('focus', async () => {
     const previous = state.revision;
     try {
         const latest = await rpc('snapshot');
-        if (!busy && $('#modal').hidden && state.revision === previous && latest.revision !== previous) {
-            setState(latest); render();
+        if (!busy && $('#modal').hidden && state.revision === previous) {
+            setState(latest);
+            if (latest.revision !== previous) render();
         }
     } catch (error) { toast(error.message); }
 });

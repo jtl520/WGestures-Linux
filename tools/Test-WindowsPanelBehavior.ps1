@@ -5,7 +5,8 @@ param(
 )
 
 # Run in an interactive Windows session. The smoke uses temporary configuration
-# and test windows; it does not synthesize global keyboard or mouse input.
+# and test windows. Transfer cases synthesize native mouse/keyboard input; keep
+# the isolated test desktop idle while they run.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $AppPath = [IO.Path]::GetFullPath($AppPath)

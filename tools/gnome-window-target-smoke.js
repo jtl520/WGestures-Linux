@@ -100,6 +100,16 @@ export async function run() {
         extension._panel.close();
         print('CROSSGESTURES_PANEL_PASSTHROUGH=passed');
 
+        other.activate(global.get_current_time());
+        await Scripting.sleep(100);
+        extension._panel.showAt(1000, 560);
+        await pointAtTarget();
+        const outsidePanel = JSON.parse(extension.BeginGesture());
+        check(!extension._panel.visible && outsidePanel.windowId === target.get_id(),
+            'Outside gesture must remove the panel shield and pick the underlying unfocused window');
+        extension.EndGesture();
+        print('CROSSGESTURES_PANEL_SHIELD_TARGET=passed');
+
         await pointAtTarget();
         const closing = JSON.parse(extension.BeginGesture());
         check(closing.windowId === target.get_id(), 'Closing fixture target was not captured');

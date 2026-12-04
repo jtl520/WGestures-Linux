@@ -8,7 +8,7 @@ import {createDefaultConfig, findMatchingProfile, normalizeConfig, resolveGestur
 import {importLegacyConfig} from '../core/importer.js';
 import {exportPortableConfig, importConfig} from '../core/portable.js';
 import {GestureSession, ReplayGuard} from '../core/input-state.js';
-import {createDefaultPanel, panelPage, matchesExecutableName, normalizePanel, validPanelTarget, visiblePanelRows} from '../core/panel.js';
+import {createDefaultPanel, panelPage, panelSlotSnapshot, movePanelSlot, pastePanelSlot, matchesExecutableName, normalizePanel, validPanelTarget, visiblePanelRows} from '../core/panel.js';
 import {
     actionDisplayName, copyAccelerator, displayAccelerator, isTerminalIdentity,
     normalizeAccelerator, pasteAccelerator,
@@ -109,6 +109,82 @@ test('gesture keys reject invalid input', () => {
     assert.throws(() => gestureKey('left-button', ['left']));
 });
 
+function transferFixture() {
+    const config = createDefaultPanel();
+    config.pages[0].slots[0] = {id: 'a', label: 'A', type: 'application', target: '/usr/bin/true',
+        description: 'Full item', arguments: '--one', workingDirectory: '/tmp', runAsAdministrator: true, activateIfRunning: true};
+    config.pages[0].slots[1] = {id: 'b', label: 'B', type: 'url', target: 'https://example.com', browser: 'firefox.desktop'};
+    config.pages.push({id: 'other', name: 'Other', slots: Array(16).fill(null)});
+    return config;
+}
+
+test('slot drag moves to empty space, swaps occupied slots and ignores the origin', () => {
+    const config = transferFixture();
+    const source = panelSlotSnapshot(config, 'page-1', 0);
+    assert.equal(movePanelSlot(config, source, source), false);
+    assert.equal(movePanelSlot(config, source, panelSlotSnapshot(config, 'page-1', 3)), true);
+    assert.equal(config.pages[0].slots[0], null);
+    assert.deepEqual(config.pages[0].slots[3], source.item);
+    const other = panelSlotSnapshot(config, 'page-1', 1);
+    movePanelSlot(config, panelSlotSnapshot(config, 'page-1', 3), other);
+    assert.deepEqual(config.pages[0].slots[1], source.item);
+    assert.deepEqual(config.pages[0].slots[3], other.item);
+});
+
+test('drag validates both full snapshots before mutating either slot', () => {
+    for (const changed of [0, 1]) {
+        const config = transferFixture();
+        const source = panelSlotSnapshot(config, 'page-1', 0);
+        const target = panelSlotSnapshot(config, 'page-1', 1);
+        config.pages[0].slots[changed].label = 'External edit';
+        const saved = JSON.stringify(config);
+        assert.throws(() => movePanelSlot(config, source, target), /变化/);
+        assert.equal(JSON.stringify(config), saved);
+    }
+});
+
+test('copy preserves all fields, survives source deletion and can paste repeatedly with fresh IDs', () => {
+    const config = transferFixture();
+    const clip = {mode: 'copy', source: panelSlotSnapshot(config, 'page-1', 0)};
+    config.pages[0].slots[0] = null;
+    let id = 0;
+    for (const index of [0, 1])
+        assert.equal(pastePanelSlot(config, clip, panelSlotSnapshot(config, 'other', index), () => `new-${++id}`), true);
+    for (const [index, item] of config.pages[1].slots.slice(0, 2).entries())
+        assert.deepEqual(item, {...clip.source.item, id: `new-${index + 1}`});
+    assert.equal(clip.source.item.id, 'a');
+});
+
+test('cut is one source/target mutation and stale or deleted source never overwrites target', () => {
+    for (const change of ['label', 'delete', 'page']) {
+        const config = transferFixture();
+        const clip = {mode: 'cut', source: panelSlotSnapshot(config, 'page-1', 0)};
+        const target = panelSlotSnapshot(config, 'other', 2);
+        if (change === 'label') config.pages[0].slots[0].label = 'Changed';
+        if (change === 'delete') config.pages[0].slots[0] = null;
+        if (change === 'page') config.pages.shift();
+        const saved = JSON.stringify(config);
+        assert.throws(() => pastePanelSlot(config, clip, target, () => 'new'));
+        assert.equal(JSON.stringify(config), saved);
+    }
+    const config = transferFixture();
+    const clip = {mode: 'cut', source: panelSlotSnapshot(config, 'page-1', 0)};
+    assert.equal(pastePanelSlot(config, clip, clip.source, () => 'new'), false);
+    pastePanelSlot(config, clip, panelSlotSnapshot(config, 'other', 0), () => 'new');
+    assert.equal(config.pages[0].slots[0], null);
+    assert.deepEqual(config.pages[1].slots[0], clip.source.item);
+});
+
+test('paste refuses an occupied destination changed after replacement confirmation', () => {
+    const config = transferFixture();
+    const clip = {mode: 'cut', source: panelSlotSnapshot(config, 'page-1', 0)};
+    const target = panelSlotSnapshot(config, 'page-1', 1);
+    config.pages[0].slots[1].browser = 'other.desktop';
+    const saved = JSON.stringify(config);
+    assert.throws(() => pastePanelSlot(config, clip, target, () => 'new'), /变化/);
+    assert.equal(JSON.stringify(config), saved);
+});
+
 test('panel v1 migration preserves every slot and emits canonical v2 pages', () => {
     const slots = Array(16).fill(null);
     slots[15] = {id: 'last', type: 'application', target: '/usr/bin/true', label: 'Last'};
@@ -187,25 +263,26 @@ test('GNOME indicator exposes a fallback panel entry and responsive layout', () 
     assert.match(shellPanelSource, /this\._layout\.tileWidth/);
 });
 
-test('GNOME panel exposes the four direct empty-slot actions', () => {
+test('GNOME panel exposes the five direct empty-slot actions', () => {
     const labelsBlock = shellPanelSource.match(
         /const PANEL_ACTION_LABELS = Object\.freeze\(\{([\s\S]*?)\}\);/
     );
     assert.ok(labelsBlock, 'panel action labels are missing');
     const entries = [...labelsBlock[1].matchAll(
-        /(application|file|folder|url):\s*'([^']+)'/g
+        /(application|file|folder|url|command):\s*'([^']+)'/g
     )].map(match => [match[1], match[2]]);
     assert.deepEqual(Object.fromEntries(entries), {
         application: '启动软件',
         file: '打开文件',
         folder: '打开文件夹',
         url: '打开网址',
+        command: '运行命令',
     });
     assert.match(shellPanelSource, /new PopupMenu\.PopupMenu\(button,/);
     assert.match(shellPanelSource, /menu\.addAction\(label,/);
     assert.match(shellPanelSource, /command\.push\('--panel-type', initialType\)/);
-    assert.match(shellPanelSource, /menu\.addAction\('编辑'/);
-    assert.match(shellPanelSource, /menu\.addAction\('删除'/);
+    assert.match(shellPanelSource, /this\._addItemMenuAction\(menu, '编辑'/);
+    assert.match(shellPanelSource, /this\._addItemMenuAction\(menu, '删除'/);
 });
 
 test('GNOME folder items prefer a real file manager over an incorrect URI handler', () => {
@@ -216,7 +293,7 @@ test('GNOME folder items prefer a real file manager over an incorrect URI handle
 });
 
 test('GNOME panel reuses its tile tree and refreshes cached site icons', () => {
-    assert.match(shellPanelSource, /if \(this\._dirty \|\| !this\._config\)\s*this\._reload\(\)/);
+    assert.match(shellPanelSource, /if \(this\._dirty \|\| !this\._config\)[\s\S]{0,40}this\._reload\(\)/);
     assert.match(shellPanelSource, /GLib\.get_user_cache_dir\(\)/);
     assert.match(shellPanelSource, /'--panel-fetch-icon'/);
     assert.match(shellPanelSource, /new Gio\.FileIcon/);

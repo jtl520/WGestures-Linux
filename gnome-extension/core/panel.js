@@ -1,6 +1,18 @@
 export const PANEL_SCHEMA_VERSION = 2;
 export const PANEL_SLOT_COUNT = 16;
-export const PANEL_ITEM_TYPES = Object.freeze(['application', 'file', 'folder', 'url']);
+export const PANEL_ITEM_TYPES = Object.freeze(['application', 'file', 'folder', 'url', 'command']);
+
+// At most five tokens keep navigation within the four-column panel.
+// Numbers are one-based; null is a non-interactive ellipsis.
+export function panelPageNumbers(current, count) {
+    if (count <= 5)
+        return Array.from({length: count}, (_, index) => index + 1);
+    if (current <= 3)
+        return [1, 2, 3, null, count];
+    if (current >= count - 2)
+        return [1, null, count - 2, count - 1, count];
+    return [1, null, current, null, count];
+}
 
 export function visiblePanelRows(slots, expanded = false) {
     if (expanded)
@@ -28,10 +40,69 @@ export function panelPage(config, pageId = null) {
     return config.pages[0];
 }
 
+function slotAt(config, pageId, index) {
+    if (!Number.isInteger(index) || index < 0 || index >= PANEL_SLOT_COUNT)
+        throw new Error('面板格子位置无效');
+    return panelPage(config, pageId).slots[index];
+}
+
+export function panelItemsEqual(left, right) {
+    const signature = item => item === null ? null : JSON.stringify(
+        Object.keys(item).sort().map(key => [key, item[key]]));
+    return signature(left) === signature(right);
+}
+
+export function panelSlotSnapshot(config, pageId, index) {
+    return {pageId, index, item: JSON.parse(JSON.stringify(slotAt(config, pageId, index)))};
+}
+
+function checkSlotSnapshot(config, snapshot) {
+    if (!panelItemsEqual(slotAt(config, snapshot.pageId, snapshot.index), snapshot.item))
+        throw new Error('格子内容已变化，请重新操作');
+}
+
+export function movePanelSlot(config, source, target) {
+    if (source.pageId !== target.pageId)
+        throw new Error('跨页移动请使用剪切和粘贴');
+    if (source.index === target.index)
+        return false;
+    checkSlotSnapshot(config, source);
+    checkSlotSnapshot(config, target);
+    if (!source.item)
+        throw new Error('源格子为空');
+    const slots = panelPage(config, source.pageId).slots;
+    [slots[source.index], slots[target.index]] = [slots[target.index], slots[source.index]];
+    return true;
+}
+
+export function pastePanelSlot(config, clipboard, target, newId) {
+    if (!clipboard || !['copy', 'cut'].includes(clipboard.mode) || !clipboard.source.item)
+        throw new Error('没有可粘贴的格子');
+    const source = clipboard.source;
+    if (clipboard.mode === 'cut' && source.pageId === target.pageId && source.index === target.index)
+        return false;
+    checkSlotSnapshot(config, target);
+    if (clipboard.mode === 'cut')
+        checkSlotSnapshot(config, source);
+    const slots = panelPage(config, target.pageId).slots;
+    const item = JSON.parse(JSON.stringify(source.item));
+    const ids = new Set(slots.filter((value, index) => value && index !== target.index &&
+        !(clipboard.mode === 'cut' && source.pageId === target.pageId && index === source.index)).map(value => value.id));
+    if (clipboard.mode === 'copy' || ids.has(item.id)) {
+        do { item.id = newId(); } while (ids.has(item.id) || item.id === source.item.id);
+    }
+    if (clipboard.mode === 'cut')
+        panelPage(config, source.pageId).slots[source.index] = null;
+    slots[target.index] = item;
+    return true;
+}
+
 export function validPanelTarget(type, target) {
     const value = String(target || '').trim();
     if (!value)
         return false;
+    if (type === 'command')
+        return !value.includes('\0');
     if (type === 'application')
         return !value.includes('\\');
     if (type === 'file' || type === 'folder')
@@ -42,6 +113,8 @@ export function validPanelTarget(type, target) {
 }
 
 export function defaultPanelLabel(type, target) {
+    if (type === 'command')
+        return '运行命令';
     const value = String(target || '').trim();
     if (type === 'url') {
         const match = value.match(/^https?:\/\/([^/?#]+)/i);
@@ -117,14 +190,39 @@ function normalizeSlots(raw, warnings) {
             return null;
         }
         const id = normalizedId(item.id, `slot-${index + 1}`, seenIds, reservedIds);
-        const target = String(item.target).trim();
+        const target = item.type === 'command' ? String(item.target) : String(item.target).trim();
         const normalized = {
             id,
             label: String(item.label || '').trim() || defaultPanelLabel(item.type, target),
             type: item.type,
             target,
         };
+        if (item.type === 'command') {
+            if (typeof item.target !== 'string') {
+                warnings.push(`已忽略第 ${index + 1} 个命令无效的面板格子`);
+                return null;
+            }
+            // These paths are command data. Dropping an invalid path would
+            // change what runs, so reject the slot instead of losing the field.
+            for (const key of ['commandFile', 'workingDirectory']) {
+                if (item[key] && typeof item[key] !== 'string') {
+                    warnings.push(`已忽略第 ${index + 1} 个命令路径无效的面板格子`);
+                    return null;
+                }
+                const value = String(item[key] || '');
+                if (value && (!value.startsWith('/') || value.includes('\0'))) {
+                    warnings.push(`已忽略第 ${index + 1} 个命令路径无效的面板格子`);
+                    return null;
+                }
+                if (value)
+                    normalized[key] = value;
+            }
+            normalized.keepTerminalOpen = typeof item.keepTerminalOpen === 'boolean'
+                ? item.keepTerminalOpen : true;
+        }
         for (const key of ['description', 'arguments', 'workingDirectory', 'browser']) {
+            if (item.type === 'command' && key === 'workingDirectory')
+                continue;
             const value = String(item[key] || '').trim();
             if (value)
                 normalized[key] = value;

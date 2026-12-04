@@ -19,6 +19,7 @@ using Screen = System.Windows.Forms.Screen;
 // Loads the real App assembly and its production input wiring. Hook callbacks
 // receive fixtures on a worker thread; no keys/clicks are injected globally.
 // Native forms, focus, menus, modal editors, GDI text and PNGs require Windows.
+// Transfer cases inject real mouse/keyboard input only into the isolated test panel.
 internal static class WindowsPanelBehaviorSmoke
 {
     const BindingFlags Members = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
@@ -28,6 +29,7 @@ internal static class WindowsPanelBehaviorSmoke
     static int checks;
     static Exception uiError;
     static int selectedScalePercent = 100;
+    static string selectedSkin = "frost";
     static bool selectedDefaultExpanded;
     static readonly System.Collections.Generic.List<string> completedGroups = new System.Collections.Generic.List<string>();
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
@@ -275,7 +277,7 @@ internal static class WindowsPanelBehaviorSmoke
             var previous = 0F;
             foreach (var percent in new[] { 50, 75, 100, 125, 150, 200 }) {
                 var scale = (float)calculate.Invoke(null, new object[] { area, dpi, percent });
-                Check(scale >= previous && Math.Round(380 * scale) <= area.Width && Math.Round(446 * scale) <= area.Height,
+                Check(scale >= previous && Math.Round(380 * scale) <= area.Width && Math.Round(490 * scale) <= area.Height,
                     "Scale was not monotonic or exceeded the monitor at " + area + "/" + dpi + "/" + percent);
                 previous = scale;
             }
@@ -301,7 +303,7 @@ internal static class WindowsPanelBehaviorSmoke
             Check(tiles[0].Image.Width == Math.Max(1, (int)Math.Round(36 * expectedScale)) &&
                 tiles[0].Margin.Left == Math.Max(1, (int)Math.Round(2 * expectedScale)), "Icon or spacing did not scale at " + percent);
             var expand = (Button)Field(panel, "_expand"); expand.PerformClick(); Pump();
-            Check(workingArea.Contains(panel.Bounds) && panel.Height == (int)Math.Round(446 * expectedScale),
+            Check(workingArea.Contains(panel.Bounds) && panel.Height == (int)Math.Round(490 * expectedScale),
                 "Expanded panel exceeded work area at " + percent);
             var last = tiles[15].PointToScreen(new Point(tiles[15].Width / 2, tiles[15].Height / 2));
             Check(tracker.PanelDismissalHitTest(last) && tracker.PanelSurfaceHitTest(last), "Scaled bounds snapshot stale at " + percent);
@@ -383,8 +385,12 @@ internal static class WindowsPanelBehaviorSmoke
             SendMessage(wheelTile.Handle, 0x020A, new IntPtr(120 << 16), IntPtr.Zero); Pump();
             Check((string)PanelDocument(path)["activePageId"] == "page-1", "Native tile wheel did not select the previous page");
             Call(panel, "ChangePage", -1); Check((string)PanelDocument(path)["activePageId"] == "page-1", "Previous page wrapped at the start");
-            SendMessage(((Label)Field(panel, "_pageNumber")).Handle, 0x020A, new IntPtr(-120 << 16), IntPtr.Zero); Pump();
-            Check((string)PanelDocument(path)["activePageId"] == secondId, "Native label wheel did not select the next page");
+            var pageNumbers = (System.Collections.IList)Field(panel, "_pageNumbers");
+            ((Button)pageNumbers[1]).PerformClick(); Pump();
+            Check((string)PanelDocument(path)["activePageId"] == secondId, "Direct page button did not select the second page");
+            ((Button)pageNumbers[0]).PerformClick(); Pump();
+            SendMessage(((Control)pageNumbers[0]).Handle, 0x020A, new IntPtr(-120 << 16), IntPtr.Zero); Pump();
+            Check((string)PanelDocument(path)["activePageId"] == secondId, "Native page-number wheel did not select the next page");
             SendMessage(((Button)Field(panel, "_previousPage")).Handle, 0x020A, new IntPtr(120 << 16), IntPtr.Zero); Pump();
             Check((string)PanelDocument(path)["activePageId"] == "page-1", "Native navigation-button wheel did not select the previous page");
             SendMessage(wheelTile.Handle, 0x020A, new IntPtr(-120 << 16), IntPtr.Zero); Pump();
@@ -412,6 +418,19 @@ internal static class WindowsPanelBehaviorSmoke
             errors.Clear();
             for (var i = 0; i < 12; i++) Call(panel, "AddPage");
             Check(((JArray)PanelDocument(path)["pages"]).Count == 13, "Adding pages imposed a fixed small page limit");
+            pageNumbers = (System.Collections.IList)Field(panel, "_pageNumbers");
+            Check(pageNumbers.Count <= 5, "Direct page strip grew beyond five tokens");
+            ((Button)pageNumbers[0]).PerformClick(); Pump();
+            Check((string)PanelDocument(path)["activePageId"] == "page-1", "Direct first-page selection failed");
+            ((Button)pageNumbers[pageNumbers.Count - 1]).PerformClick(); Pump();
+            Check((string)PanelDocument(path)["activePageId"] == (string)PanelDocument(path)["pages"][12]["id"],
+                "Direct last-page selection failed");
+            var navigation = new[] { (Control)Field(panel, "_previousPage") }
+                .Concat(pageNumbers.Cast<Control>()).Concat(new[] { (Control)Field(panel, "_nextPage"),
+                    (Control)Field(panel, "_addPage"), (Control)Field(panel, "_deletePage") }).ToArray();
+            for (var n = 0; n < navigation.Length; n++)
+                Check(panel.ClientRectangle.Contains(navigation[n].Bounds) &&
+                    (n == 0 || navigation[n - 1].Right <= navigation[n].Left), "Page controls overlap or leave the panel");
             Check(Screen.FromControl(panel).WorkingArea.Contains(panel.Bounds), "Pagination controls broke screen-edge fitting");
             using (var bitmap = new Bitmap(panel.Width, panel.Height)) {
                 panel.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
@@ -428,6 +447,317 @@ internal static class WindowsPanelBehaviorSmoke
             File.WriteAllBytes(path, original); Set(panel, "_configStamp", DateTime.MinValue);
             panel.GetType().GetProperty("NotifyError").SetValue(panel, null);
             Show();
+        }
+    }
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool GetUserObjectInformation(IntPtr handle, int index, System.Text.StringBuilder information, uint length, out uint needed);
+    [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int count);
+    static object WindowDetails(IntPtr window)
+    {
+        var chain = new System.Collections.Generic.List<object>();
+        var seen = new System.Collections.Generic.HashSet<IntPtr>();
+        while (window != IntPtr.Zero && chain.Count < 12 && seen.Add(window)) {
+            var name = new System.Text.StringBuilder(256); GetClassName(window, name, name.Capacity);
+            var title = new System.Text.StringBuilder(512); GetWindowText(window, title, title.Capacity);
+            uint pid; var thread = Native.GetWindowThreadProcessId(window, out pid);
+            string processPath;
+            try { using (var process = Process.GetProcessById((int)pid)) processPath = process.MainModule.FileName; }
+            catch (Exception error) { processPath = error.GetType().Name + ": " + error.Message; }
+            var parent = Native.GetParent(window); var owner = GetWindow(window, 4);
+            chain.Add(new { handle = window.ToInt64(), windowClass = name.ToString(), title = title.ToString(),
+                pid, thread, processPath, parent = parent.ToInt64(), owner = owner.ToInt64() });
+            window = parent != IntPtr.Zero ? parent : owner;
+        }
+        return chain;
+    }
+    static string InputDesktopName()
+    {
+        var desktop = OpenInputDesktop(0, false, 1);
+        if (desktop == IntPtr.Zero) return "OpenInputDesktop error " + Marshal.GetLastWin32Error();
+        try {
+            var name = new System.Text.StringBuilder(256); uint needed;
+            return GetUserObjectInformation(desktop, 2, name, 512, out needed)
+                ? name.ToString() : "GetUserObjectInformation error " + Marshal.GetLastWin32Error();
+        } finally { CloseDesktop(desktop); }
+    }
+    static void NativeClick(Control control)
+    {
+        Check(Visible && control.Enabled && !control.IsDisposed, "Native click target is unavailable");
+        // Layout cases leave the pointer over changing controls; leave the panel
+        // first so the native tooltip receives mouse-leave before the next click.
+        var away = Outside;
+        Check(SetCursorPos(away.X, away.Y), "Could not clear previous native hover position");
+        Pump(250);
+        panel.Activate();
+        var activationRequested = SetForegroundWindow(panel.Handle);
+        control.Focus(); Pump(70);
+        var center = control.PointToScreen(new Point(control.Width / 2, control.Height / 2));
+        var cursorSet = SetCursorPos(center.X, center.Y); Pump(70);
+        var cursor = Cursor.Position;
+        var foreground = GetForegroundWindow();
+        var hit = Native.WindowFromPoint(new Native.POINT { x = cursor.X, y = cursor.Y });
+        var inputDesktop = InputDesktopName();
+        File.AppendAllText(Path.Combine(output, "native-click-events.jsonl"), JsonConvert.SerializeObject(new {
+            utc = DateTime.UtcNow.ToString("o"), target = control.Text, scale = selectedScalePercent,
+            activationRequested, cursorSet, inputDesktop, center, cursor, panelBounds = panel.Bounds,
+            panelVisible = Visible, containsFocus = panel.ContainsFocus, panelHandle = panel.Handle.ToInt64(),
+            targetHandle = control.Handle.ToInt64(), foreground = foreground.ToInt64(), hit = hit.ToInt64(),
+            hitWindowChain = WindowDetails(hit), targetWindowChain = WindowDetails(control.Handle)
+        }) + Environment.NewLine);
+        Check(foreground == panel.Handle, "Native click panel is not foreground; input desktop: " + inputDesktop);
+        Check(cursorSet && cursor == center, "Native click cursor did not reach target; input desktop: " + inputDesktop);
+        Check(hit == control.Handle, "Native click hit a different window; see native-click-events.jsonl");
+        try { mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); Pump(70); }
+        finally { mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero); }
+        Pump(150);
+    }
+    static void NavigationScreenshot(string name)
+    {
+        Pump(100);
+        using (var bitmap = new Bitmap(panel.Width, panel.Height)) {
+            using (var graphics = Graphics.FromImage(bitmap))
+                graphics.CopyFromScreen(panel.Location, Point.Empty, bitmap.Size);
+            bitmap.Save(Path.Combine(output, name + ".png"), ImageFormat.Png);
+        }
+    }
+    static void DirectNavigationCases()
+    {
+        var path = Path.Combine(output, "profile", "panel-v1.json");
+        var original = File.ReadAllBytes(path);
+        var oldCursor = Cursor.Position;
+        var errors = new System.Collections.Generic.List<string>();
+        Action<int, int> seed = (count, current) => {
+            var pages = new JArray(Enumerable.Range(1, count).Select(number => new JObject {
+                ["id"] = "direct-" + number, ["name"] = "第 " + number + " 页",
+                ["slots"] = new JArray(Enumerable.Range(0, 16).Select(_ => JValue.CreateNull())) }));
+            File.WriteAllText(path, new JObject { ["schemaVersion"] = 2, ["activePageId"] = "direct-" + current,
+                ["pages"] = pages }.ToString());
+            Set(panel, "_configStamp", DateTime.MinValue); Show();
+        };
+        Func<int, Button> numbered = number => ((IEnumerable)Field(panel, "_pageNumbers"))
+            .Cast<Control>().OfType<Button>().Single(button => button.Text == number.ToString());
+        Action<int> verify = number => {
+            Check((string)PanelDocument(path)["activePageId"] == "direct-" + number, "Numbered click did not persist page " + number);
+            var buttons = ((IEnumerable)Field(panel, "_pageNumbers")).Cast<Control>().OfType<Button>().ToArray();
+            Check(buttons.Count(button => (bool)Field(button, "CurrentPage")) == 1 &&
+                (bool)Field(numbered(number), "CurrentPage"), "Current page highlight is incorrect");
+            Check(Visible && uiError == null, "Numbered navigation closed the panel or raised a UI error");
+        };
+        try {
+            selectedDefaultExpanded = false;
+            panel.GetType().GetProperty("NotifyError").SetValue(panel, new Action<string>(errors.Add));
+            seed(5, 3);
+            foreach (var percent in new[] { 50, 75, 100, 125, 150, 200 }) {
+                selectedScalePercent = percent; Call(panel, "RefreshAppearance"); Pump();
+                var controls = new[] { (Control)Field(panel, "_previousPage") }
+                    .Concat(((IEnumerable)Field(panel, "_pageNumbers")).Cast<Control>())
+                    .Concat(new[] { (Control)Field(panel, "_nextPage"), (Control)Field(panel, "_addPage"),
+                        (Control)Field(panel, "_deletePage") }).ToArray();
+                for (var i = 0; i < controls.Length; i++)
+                    Check(panel.ClientRectangle.Contains(controls[i].Bounds) &&
+                        (i == 0 || controls[i - 1].Right <= controls[i].Left), "Navigation clipped at scale " + percent);
+                NativeClick(numbered(5)); verify(5);
+                Check(!((Button)Field(panel, "_nextPage")).Enabled, "Last-page arrow enabled");
+                NativeClick(numbered(1)); verify(1);
+                Check(!((Button)Field(panel, "_previousPage")).Enabled, "First-page arrow enabled");
+                NativeClick(numbered(3)); verify(3);
+                NavigationScreenshot("direct-pages-scale-" + percent);
+                Checkpoint("direct-pages-scale-" + percent);
+            }
+            selectedScalePercent = 100; Call(panel, "RefreshAppearance"); Pump();
+            foreach (var skin in new[] { "frost", "graphite", "navy", "cream", "celadon", "violet" }) {
+                selectedSkin = skin; Call(panel, "RefreshAppearance"); Pump();
+                verify(3); NavigationScreenshot("direct-pages-skin-" + skin);
+            }
+            selectedSkin = "frost"; Call(panel, "RefreshAppearance"); Pump();
+            seed(100, 50);
+            var visibleNumbers = ((IEnumerable)Field(panel, "_pageNumbers")).Cast<Control>().OfType<Button>().Select(b => b.Text);
+            Check(string.Join(",", visibleNumbers) == "1,50,100", "Hundred-page strip lost its endpoints/current page");
+            NavigationScreenshot("direct-pages-100");
+            NativeClick(numbered(100)); verify(100);
+            NativeClick(numbered(1)); verify(1);
+            numbered(3).Focus(); Pump();
+            keybd_event((byte)Keys.Space, 0, 0, UIntPtr.Zero); Pump(70);
+            keybd_event((byte)Keys.Space, 0, 2, UIntPtr.Zero); Pump(); verify(3);
+            numbered(100).Focus(); Pump();
+            keybd_event((byte)Keys.Enter, 0, 0, UIntPtr.Zero); Pump(70);
+            keybd_event((byte)Keys.Enter, 0, 2, UIntPtr.Zero); Pump(); verify(100);
+            var unchanged = File.ReadAllBytes(path);
+            Set(panel, "_editing", true); Call(panel, "SelectPage", "direct-1"); Set(panel, "_editing", false);
+            Set(panel, "_dragging", true); Call(panel, "SelectPage", "direct-1"); Set(panel, "_dragging", false);
+            Call(panel, "PublishInputState");
+            Check(unchanged.SequenceEqual(File.ReadAllBytes(path)), "Numbered navigation bypassed editor/drag guard");
+            NativeClick((Button)Field(panel, "_addPage"));
+            Check(((JArray)PanelDocument(path)["pages"]).Count == 101, "Large add button did not create a page");
+            Check((string)PanelDocument(path)["activePageId"] == (string)PanelDocument(path)["pages"][100]["id"],
+                "Add button did not activate the new page");
+            Call(panel, "SelectPage", "direct-100"); Pump();
+            var concurrent = PanelDocument(path);
+            ((JArray)concurrent["pages"]).RemoveAt(0);
+            File.WriteAllText(path, concurrent.ToString());
+            unchanged = File.ReadAllBytes(path);
+            Call(panel, "SelectPage", "direct-1");
+            Check(errors.Count == 1 && unchanged.SequenceEqual(File.ReadAllBytes(path)), "Stale page ID recreated a deleted page");
+            Checkpoint("direct-pages-keyboard-100-pages-and-guards");
+        } catch {
+            NavigationScreenshot("direct-pages-failure");
+            throw;
+        } finally {
+            keybd_event((byte)Keys.Space, 0, 2, UIntPtr.Zero); keybd_event((byte)Keys.Enter, 0, 2, UIntPtr.Zero);
+            mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+            selectedSkin = "frost"; selectedScalePercent = 100; selectedDefaultExpanded = false;
+            Set(panel, "_editing", false); Set(panel, "_dragging", false);
+            File.WriteAllBytes(path, original); Set(panel, "_configStamp", DateTime.MinValue);
+            panel.GetType().GetProperty("NotifyError").SetValue(panel, null); Show();
+            Cursor.Position = oldCursor;
+        }
+    }
+    static void Shortcut(Keys key)
+    {
+        keybd_event(0x11, 0, 0, UIntPtr.Zero);
+        keybd_event((byte)key, 0, 0, UIntPtr.Zero);
+        Pump(50);
+        keybd_event((byte)key, 0, 2, UIntPtr.Zero);
+        keybd_event(0x11, 0, 2, UIntPtr.Zero);
+        Pump(80);
+    }
+    static void NativeDrag(int sourceIndex, int targetIndex, bool cancel, bool outside)
+    {
+        var tiles = (Button[])Field(panel, "_tiles");
+        var from = tiles[sourceIndex].PointToScreen(new Point(tiles[sourceIndex].Width / 2, tiles[sourceIndex].Height / 2));
+        var to = outside ? new Point(panel.Right + 30, panel.Top + 30)
+            : tiles[targetIndex].PointToScreen(new Point(tiles[targetIndex].Width / 2, tiles[targetIndex].Height / 2));
+        var previousCursor = Cursor.Position;
+        bool observedDrag = false;
+        Exception workerError = null;
+        using (var timer = new System.Windows.Forms.Timer { Interval = 25 }) {
+            timer.Tick += delegate {
+                if (!(bool)Field(panel, "_dragging")) return;
+                observedDrag = true;
+                try {
+                    Check(!tracker.PanelDismissalAllowed(), "Drag did not suspend popup dismissal");
+                    var before = panel.Size;
+                    Call(panel, "RefreshAppearance"); Call(panel, "ChangePage", 1);
+                    Check(panel.Size == before, "Drag rebuilt the panel layout");
+                } catch (Exception error) { uiError = error; }
+            };
+            var worker = new Thread(() => {
+                try {
+                    Thread.Sleep(60); SetCursorPos(from.X, from.Y); Thread.Sleep(60);
+                    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(100);
+                    SetCursorPos(from.X + SystemInformation.DragSize.Width + 12, from.Y + 2); Thread.Sleep(150);
+                    SetCursorPos(to.X, to.Y); Thread.Sleep(180);
+                    if (cancel) { keybd_event(0x1B, 0, 0, UIntPtr.Zero); Thread.Sleep(80); keybd_event(0x1B, 0, 2, UIntPtr.Zero); }
+                } catch (Exception error) { workerError = error; }
+                finally { mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero); }
+            });
+            timer.Start(); worker.Start();
+            var timeout = Stopwatch.StartNew();
+            while (worker.IsAlive && timeout.ElapsedMilliseconds < 8000) Pump(20);
+            Check(worker.Join(500), "Native mouse worker did not finish");
+            timer.Stop(); Pump(150);
+        }
+        SetCursorPos(previousCursor.X, previousCursor.Y);
+        if (workerError != null) throw workerError;
+        Check(observedDrag, "Native mouse motion did not enter the production OLE drag loop");
+        Check(Visible && !(bool)Field(panel, "_dragging"), "Drag ended by closing or leaving the panel stuck");
+    }
+    static void ConfirmTransfer(bool yes, Action action, Action beforeResponse = null)
+    {
+        bool answered = false;
+        using (var timer = new System.Windows.Forms.Timer { Interval = 25 }) {
+            timer.Tick += delegate {
+                EnumThreadWindows(GetCurrentThreadId(), (window, unused) => {
+                    var name = new System.Text.StringBuilder(80); GetClassName(window, name, name.Capacity);
+                    if (name.ToString() != "#32770" || GetWindow(window, 4) != panel.Handle) return true;
+                    timer.Stop(); answered = true;
+                    if (beforeResponse != null) beforeResponse();
+                    SendMessage(window, 0x111, (IntPtr)(yes ? 6 : 7), IntPtr.Zero);
+                    return false;
+                }, IntPtr.Zero);
+            };
+            timer.Start(); action();
+        }
+        Pump(); Check(answered, "Occupied paste did not request confirmation");
+    }
+    static JObject WithoutId(JToken item) { var result = (JObject)item.DeepClone(); result.Remove("id"); return result; }
+    static void TransferCases()
+    {
+        var path = Path.Combine(output, "profile", "panel-v1.json");
+        var originalBytes = File.ReadAllBytes(path);
+        var errors = new System.Collections.Generic.List<string>();
+        panel.GetType().GetProperty("NotifyError").SetValue(panel, new Action<string>(errors.Add));
+        try {
+            var profile = Path.Combine(output, "profile");
+            var first = new JObject { ["id"] = "all-fields", ["label"] = "完整属性", ["type"] = "application",
+                ["target"] = Path.Combine(profile, "must-not-launch.exe"), ["description"] = "Keep description",
+                ["arguments"] = "--value \"含空格\"", ["workingDirectory"] = profile,
+                ["runAsAdministrator"] = true, ["activateIfRunning"] = true, ["browser"] = Path.Combine(profile, "browser.exe") };
+            var second = (JObject)first.DeepClone(); second["id"] = "second"; second["label"] = "Second";
+            var slots = new JArray(Enumerable.Range(0, 16).Select(i => i == 0 ? (JToken)first : i == 1 ? second : JValue.CreateNull()));
+            File.WriteAllText(path, new JObject { ["schemaVersion"] = 2, ["activePageId"] = "page-1",
+                ["pages"] = new JArray(new JObject { ["id"] = "page-1", ["name"] = "First", ["slots"] = slots }) }.ToString());
+            Set(panel, "_configStamp", DateTime.MinValue); Show();
+            NativeDrag(0, 2, false, false);
+            var document = PanelDocument(path);
+            Check(document["pages"][0]["slots"][0].Type == JTokenType.Null && JToken.DeepEquals(first, document["pages"][0]["slots"][2]), "Native drag to empty slot lost fields");
+            NativeDrag(2, 1, false, false); document = PanelDocument(path);
+            Check(JToken.DeepEquals(first, document["pages"][0]["slots"][1]) && JToken.DeepEquals(second, document["pages"][0]["slots"][2]), "Native occupied drag did not swap complete items");
+            var stable = File.ReadAllBytes(path);
+            NativeDrag(1, 1, false, false); Check(stable.SequenceEqual(File.ReadAllBytes(path)), "Same-position native drag wrote data");
+            NativeDrag(1, 0, false, true); Check(stable.SequenceEqual(File.ReadAllBytes(path)), "Dropping outside the panel wrote data");
+            NativeDrag(1, 0, true, false); Check(stable.SequenceEqual(File.ReadAllBytes(path)), "Escape-canceled native drag wrote data");
+            Check(errors.Count == 0 && Visible, "Finishing a native drag accidentally launched the item");
+            var tiles = (Button[])Field(panel, "_tiles");
+            tiles[1].Focus(); Shortcut(Keys.C);
+            Check(Field(panel, "_clipboard") != null, "Native Ctrl+C did not copy the selected tile");
+            Call(panel, "AddPage"); Pump(); tiles[0].Focus(); Shortcut(Keys.V);
+            document = PanelDocument(path);
+            Check(JToken.DeepEquals(WithoutId(first), WithoutId(document["pages"][1]["slots"][0])) &&
+                (string)document["pages"][1]["slots"][0]["id"] != "all-fields", "Cross-page Ctrl+V lost attributes or reused an ID");
+            var copyId = (string)document["pages"][1]["slots"][0]["id"];
+            Show(); tiles[1].Focus(); Shortcut(Keys.V); document = PanelDocument(path);
+            Check((string)document["pages"][1]["slots"][1]["id"] != copyId, "Clipboard did not survive closing or repeated paste reused an ID");
+            tiles[0].Focus(); stable = File.ReadAllBytes(path); Shortcut(Keys.X);
+            Check(stable.SequenceEqual(File.ReadAllBytes(path)) && (bool)Field(tiles[0], "CutPending"), "Cut must only mark the source before paste");
+            using (var bitmap = new Bitmap(panel.Width, panel.Height)) { panel.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size)); bitmap.Save(Path.Combine(output, "panel-cut.png"), ImageFormat.Png); }
+            Call(panel, "ChangePage", -1); Pump(); tiles[0].Focus(); Shortcut(Keys.V); document = PanelDocument(path);
+            Check(document["pages"][1]["slots"][0].Type == JTokenType.Null && (string)document["pages"][0]["slots"][0]["id"] == copyId && Field(panel, "_clipboard") == null,
+                "Cross-page cut did not commit atomically and clear the clipboard");
+            tiles[0].Focus(); Shortcut(Keys.X); stable = File.ReadAllBytes(path); Shortcut(Keys.V);
+            Check(stable.SequenceEqual(File.ReadAllBytes(path)) && Field(panel, "_clipboard") != null, "Cut-paste onto itself changed data or consumed the cut");
+            Shortcut(Keys.C); tiles[2].Focus(); stable = File.ReadAllBytes(path);
+            ConfirmTransfer(false, () => Shortcut(Keys.V)); Check(stable.SequenceEqual(File.ReadAllBytes(path)), "Canceled replacement wrote data");
+            ConfirmTransfer(true, () => Shortcut(Keys.V)); document = PanelDocument(path);
+            Check(JToken.DeepEquals(WithoutId(first), WithoutId(document["pages"][0]["slots"][2])), "Confirmed replacement lost fields");
+            byte[] concurrent = null;
+            ConfirmTransfer(true, () => Shortcut(Keys.V), () => {
+                var changed = PanelDocument(path); changed["pages"][0]["slots"][2]["label"] = "Concurrent target edit";
+                File.WriteAllText(path, changed.ToString()); concurrent = File.ReadAllBytes(path);
+            });
+            Check(errors.Count == 1 && concurrent.SequenceEqual(File.ReadAllBytes(path)), "Paste overwrote a target changed during confirmation");
+            Show(); tiles[0].Focus(); Shortcut(Keys.X); tiles[3].Focus(); stable = File.ReadAllBytes(path);
+            using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) Shortcut(Keys.V);
+            Check(errors.Count == 2 && stable.SequenceEqual(File.ReadAllBytes(path)) && Field(panel, "_clipboard") != null, "Failed cut commit lost its source or clipboard");
+            Shortcut(Keys.V); Check(Field(panel, "_clipboard") == null, "Cut retry did not succeed after releasing the file");
+            var foreign = new DataObject(); foreign.SetData("CrossGestures.PanelItem.Move.v1", false, "foreign-instance");
+            foreign.SetData(DataFormats.FileDrop, new[] { profile });
+            var dragArgs = new DragEventArgs(foreign, 0, 0, 0, DragDropEffects.All, DragDropEffects.Copy);
+            Call(panel, "TileDragEnter", tiles[0], dragArgs);
+            Check(dragArgs.Effect == DragDropEffects.None, "Foreign internal payload fell through to external file import");
+            Checkpoint("native-drag-and-clipboard");
+        } finally {
+            // Deliver cleanup releases outside the panel before restoring its items;
+            // a delayed mouse-up over a restored tile is a real launch gesture.
+            var away = Outside; SetCursorPos(away.X, away.Y);
+            keybd_event(0x11, 0, 2, UIntPtr.Zero); mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+            Pump(120);
+            Set(panel, "_clipboard", null); File.WriteAllBytes(path, originalBytes); Set(panel, "_configStamp", DateTime.MinValue);
+            panel.GetType().GetProperty("NotifyError").SetValue(panel, null); Show();
         }
     }
     [STAThread] static int Main(string[] args)
@@ -448,7 +778,7 @@ internal static class WindowsPanelBehaviorSmoke
             File.WriteAllText(Path.Combine(profile, "panel-v1.json"), JsonConvert.SerializeObject(new { schemaVersion = 1, slots = items }));
             var app = Assembly.LoadFrom(Path.GetFullPath(args[0]));
             using (panel = (Form)Activator.CreateInstance(app.GetType("WGestures.App.QuickPanel.QuickPanelForm"),
-                new object[] { new Func<string>(() => "frost"), new Func<int>(() => selectedScalePercent),
+                new object[] { new Func<string>(() => selectedSkin), new Func<int>(() => selectedScalePercent),
                     new Func<bool>(() => selectedDefaultExpanded) }))
             using (tracker = new Win32MousePathTracker2 { TriggerButton = 0 }) {
                 var context = new WindowsFormsSynchronizationContext();
@@ -461,10 +791,12 @@ internal static class WindowsPanelBehaviorSmoke
                 PanelDefaultStateCases(); Checkpoint("panel-default-state");
                 PanelScaleCases(); Checkpoint("independent-panel-scale");
                 PageCases(); Checkpoint("multiple-panel-pages");
+                DirectNavigationCases(); Checkpoint("direct-page-navigation");
+                TransferCases(); Checkpoint("panel-item-transfer");
                 Call(panel, "ClosePanel"); Pump(); Check(uiError == null, "Unhandled UI error");
             }
             var result = JsonConvert.SerializeObject(new { passed = true, checks, nativeForms = true,
-                hookCallbacks = "worker-thread fixtures; no global input injection", screenshots = 12, completedGroups });
+                hookCallbacks = "worker-thread fixtures; native mouse/keyboard input for direct pages and transfer", screenshots = Directory.GetFiles(output, "*.png").Length, completedGroups });
             File.WriteAllText(Path.Combine(output, "result.json"), result); Console.WriteLine(result); return 0;
         } catch (Exception error) {
             File.WriteAllText(Path.Combine(output, "result.json"), JsonConvert.SerializeObject(

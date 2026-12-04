@@ -200,6 +200,8 @@ if ($panelConfigText -notmatch 'Schema\s*=\s*2' -or
     throw 'Windows quick panel schema or middle-button arbitration is incomplete.'
 }
 
+$metadata = Get-Content (Join-Path $repoRoot 'WGestures.App\Properties\AssemblyInfo.cs') -Raw
+$expectedVersion = [regex]::Match($metadata, 'AssemblyFileVersion\("([^"]+)"\)').Groups[1].Value
 if (-not $SourceOnly) {
     $outputDir = Join-Path $repoRoot 'WGestures.App\bin\Release'
     if (Test-Path -LiteralPath (Join-Path $outputDir 'QuickStartGuide')) {
@@ -237,8 +239,6 @@ if (-not $SourceOnly) {
 
     $version = [Diagnostics.FileVersionInfo]::GetVersionInfo(
         (Join-Path $outputDir 'CrossGestures.exe')).FileVersion
-    $metadata = Get-Content (Join-Path $repoRoot 'WGestures.App\Properties\AssemblyInfo.cs') -Raw
-    $expectedVersion = [regex]::Match($metadata, 'AssemblyFileVersion\("([^"]+)"\)').Groups[1].Value
     if (!$expectedVersion -or $version -ne $expectedVersion) {
         throw "Unexpected CrossGestures.exe version: $version (expected $expectedVersion)"
     }
@@ -256,6 +256,11 @@ if (-not $SourceOnly) {
 
 if ($InstallerPath) {
     $resolvedInstaller = Resolve-Path -LiteralPath $InstallerPath
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($resolvedInstaller.Path)
+    $installerVersion = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
+    if (!$expectedVersion -or $installerVersion -ne $expectedVersion) {
+        throw "Unexpected Windows installer version: $installerVersion (expected $expectedVersion)"
+    }
     if ([IO.Path]::GetFileName($resolvedInstaller.Path) -notlike 'CrossGestures-*-Windows-Setup.exe') {
         throw "Unexpected Windows installer name: $resolvedInstaller"
     }

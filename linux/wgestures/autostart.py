@@ -39,20 +39,24 @@ def set_session_autostart(enabled):
     directory = os.path.dirname(path)
     if not os.path.isdir(directory):
         os.makedirs(directory, 0o700)
-    value = "true" if enabled else "false"
-    contents = "\n".join((
-        "[Desktop Entry]",
-        "Type=Application",
-        "Name=CrossGestures Session Backend",
-        "Exec=wgestures --daemon",
-        "TryExec=wgestures",
-        "Icon=crossgestures",
-        "Terminal=false",
-        "NoDisplay=true",
-        "Hidden={0}".format("false" if enabled else "true"),
-        "X-GNOME-Autostart-enabled={0}".format(value),
-        "",
-    ))
+    try:
+        with open(path, encoding="utf-8") as stream:
+            lines = stream.read().splitlines()
+    except FileNotFoundError:
+        lines = ["[Desktop Entry]", "Type=Application", "Name=CrossGestures Session Backend",
+                 "Exec=wgestures --daemon", "TryExec=wgestures", "Icon=crossgestures",
+                 "Terminal=false", "NoDisplay=true"]
+    # A user installation may point to a different binary than the system package.
+    # Only the visibility keys belong to the autostart setting.
+    start = next((i + 1 for i, line in enumerate(lines) if line.strip() == "[Desktop Entry]"), None)
+    if start is None:
+        raise ValueError("启动项缺少 [Desktop Entry]。")
+    end = next((i for i in range(start, len(lines)) if lines[i].strip().startswith("[")), len(lines))
+    keys = {"Hidden": "false" if enabled else "true",
+            "X-GNOME-Autostart-enabled": "true" if enabled else "false"}
+    lines[start:end] = [line for line in lines[start:end] if line.partition("=")[0].strip() not in keys] + [
+        key + "=" + value for key, value in keys.items()]
+    contents = "\n".join(lines) + "\n"
     descriptor, temporary = tempfile.mkstemp(
         prefix=AUTOSTART_FILENAME + ".", suffix=".tmp", dir=directory)
     try:

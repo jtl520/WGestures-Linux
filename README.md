@@ -1,7 +1,9 @@
 # CrossGestures — Linux 与 Windows
 
+2.2.4 统一了 Windows 和 Linux 设置页的常规选项、手势动作、应用匹配和备份入口。两端均可完整备份和恢复手势、常规设置及快捷面板。
+
 2.2.3 为中键快捷面板内置霜白、石墨、墨蓝、奶油、青瓷、暮紫 6 款皮肤。
-在“常规 → 中键快捷面板 → 面板皮肤”中选择后立即生效，保留“跟随系统”选项；切换不影响快捷项和展开状态。
+在“常规 → 快捷面板 → 面板皮肤”中选择后立即生效，保留“跟随系统”选项；切换不影响快捷项和展开状态。
 托盘提供深浅色单色版和暂停标记，两个平台共用同一图形母版。
 
 2.2.0 的默认设置窗口在 Ubuntu/X11、Ubuntu/GNOME Wayland 和 Windows 10/11
@@ -10,8 +12,8 @@
 Linux 使用 WebKitGTK，Windows 使用 WebView2，加载同一份设置页面和样式。
 Windows 安装包内置离线 WebView2 运行库；缺少依赖或启动失败时提示修复，不再切换到旧设置界面。
 当前 Windows 安装包支持 Windows 10/11。
-Windows 的 Lua、CMD、热角、滚轮修饰动作及 `.wgb` 完整备份仍从“更多 Windows
-设置”进入原编辑器；不会因打开新界面而转换或删除这些配置。
+两端提供相同的设置入口和手势动作菜单。已有的 Windows 脚本、触发角和带修饰键的手势继续按原配置执行。
+本机完整备份位于“导入与恢复 → 完整备份”。
 
 
 CrossGestures 是面向 Windows、Ubuntu、Kali 和其他 Debian 系桌面的全局鼠标手势软件。
@@ -29,12 +31,23 @@ Windows、GNOME Wayland 和 GTK3/X11 都提供独立的紧凑中键快捷面板�
 在“常规”设置中启用“中键面板”后，短按中键会在鼠标附近显示四列快捷项；末尾空行自动收起，整行填满时保留下一行用于添加，每页最多 16 个位置。点击“展开”可显示当前页全部位置；每次打开按“默认状态”选择折叠或展开。
 底部左右按钮或滚轮可切换页面，“＋”添加空白页，删除页按钮在确认后删除当前页（至少保留一页）；重新打开或重启后保留上次所在页。
 
-格子可启动软件、打开文件、文件夹或 HTTP/HTTPS 网址。空格点击或右键直接提供这四种
+“单击 Ctrl 切换面板”默认开启，独立于中键开关。单独短按并松开左或右 Ctrl 显示面板，再按一次关闭；长按、Ctrl 组合键、Ctrl 加鼠标点击或滚动不触发，菜单、编辑和拖动期间也不切换。Wayland 需要新版设备授权允许只读观察键盘；旧版只授权鼠标时，请重新运行下方的设备授权脚本。键盘事件不被拦截或记录。
+
+三个后端都支持在当前页内拖动格子：拖到空位即移动，拖到已有格子即交换位置；拖出面板或按 Esc 取消。右键“复制／剪切”，翻页后右键“粘贴”即可保留全部配置，粘贴到已有格子时需确认替换。格子获得键盘焦点后也可使用 Ctrl+C／X／V；剪切项会变淡，成功粘贴前仍保留在原位。面板内的复制内容在关闭面板后仍可使用，退出程序后清空。
+
+格子可启动软件、打开文件、文件夹、HTTP/HTTPS 网址，或在终端运行命令。空格点击或右键直接提供这五种
 新建动作，已有格子右键可编辑或删除；Windows 和 GTK3/X11 面板支持把文件、
 文件夹或 .desktop 启动器拖到空格子创建条目（网址链接拖入会成为网址格子），
-GNOME Wayland 面板暂不支持拖放。悬停格子会显示编辑对话框里填写的
+GNOME Wayland 面板暂不支持从外部拖入文件。悬停格子会显示编辑对话框里填写的
 “功能/用途说明”，未填写时显示动作类型和目标。软件格子勾选“如果程序已运行，
 激活已打开的窗口”后，三个平台都会优先激活已打开的窗口而不是重复启动。
+
+“运行命令”使用 Windows PowerShell 或 Linux sh 语法。可以直接填写完整命令，
+也可以填写 `python {file}`、`python3 {file}` 或 `java -jar {file}` 后选择文件。
+`{file}` 单独作为一个参数，文件路径会自动引用；没有占位符时把文件追加到命令末尾。
+可选工作目录，默认使用所选文件的目录（没有文件时为用户主目录）。终端默认在执行后
+保留，便于查看输出；可在格子编辑器中关闭“执行后保留终端”。保存配置不会执行命令。
+
 Linux 的“启动软件”还支持没有 `.desktop` 项的程序：在“选择软件”中点
 “选择可执行文件…”会自动填写绝对路径和工作目录；也可以手填 `./studio.sh`
 并把 Android Studio 的 `bin` 目录填入“工作目录”。启动器不会经过 shell，参数
@@ -104,7 +117,7 @@ GNOME 要求 `shell-version` 列表才能加载扩展。启动时仅为本扩展
 下载并运行：
 
 ```text
-CrossGestures-2.2.3.0-Windows-Setup.exe
+CrossGestures-2.2.4.0-x64-Windows-Setup.exe
 ```
 
 安装器会请求一次管理员权限并安装到 Program Files，以保证手势覆盖 Codex、管理员
@@ -118,7 +131,7 @@ Windows 11 可能把托盘图标放入隐藏区域；也可以从开始菜单打
 ### Windows
 
 先从托盘菜单退出 CrossGestures，然后在“设置 → 应用 → 已安装的应用”中搜索
-完整名称 `CrossGestures version 2.2.3.0` 并卸载。如果 Windows 应用列表尚未刷新，
+完整名称 `CrossGestures version 2.2.4.0` 并卸载。如果 Windows 应用列表尚未刷新，
 可直接运行 Program Files 安装目录中的卸载器：
 
 ```powershell
@@ -160,12 +173,12 @@ GNOME 的版本仅用于扩展加载器元数据，不用于判断输入后端�
 ### 2. 下载并安装
 
 从 [GitHub Releases](https://github.com/jtl520/WGestures-Linux/releases/latest)
-下载 `wgestures_2.2.3_all.deb`，保存到“下载”目录，然后运行：
+下载 `wgestures_2.2.4_all.deb`，保存到“下载”目录，然后运行：
 
 ```sh
 cd ~/Downloads
 sudo apt update
-sudo apt install ./wgestures_2.2.3_all.deb
+sudo apt install ./wgestures_2.2.4_all.deb
 ```
 
 必须使用 `apt install ./文件名.deb`，文件名前的 `./` 不能省略。APT 会自动安装
@@ -222,7 +235,7 @@ wgestures --settings
 从仓库的 **Releases** 页面下载：
 
 ```text
-wgestures_2.2.3_all.deb
+wgestures_2.2.4_all.deb
 ```
 
 联网安装时依赖会由 APT 自动解决：
@@ -230,7 +243,7 @@ wgestures_2.2.3_all.deb
 ```sh
 cd ~/Downloads
 sudo apt update
-sudo apt install ./wgestures_2.2.3_all.deb
+sudo apt install ./wgestures_2.2.4_all.deb
 wgestures --diagnose
 ```
 
@@ -275,7 +288,7 @@ wgestures --diagnose --json
 暂停和空动作。Linux Shell 命令、Desktop ID、Windows CMD/Lua/文本输入、Windows
 文件路径及修饰/滚轮手势没有可靠的跨平台等价项，因此不会被悄悄转换；导入或
 导出完成后会显示兼容数量和跳过原因。Windows 的 `.cgestures` 只导出“手势”页
-当前选中的列表；Windows 专用的 `.wgb` 完整备份仍保留。
+当前选中的列表。本机完整备份包含常规设置、手势、应用规则和快捷面板，Windows 使用 `.wgb`，Linux 使用 `.cgbak`。旧版 Windows 备份不含面板布局，恢复时保留当前面板。
 
 ## 源码结构
 

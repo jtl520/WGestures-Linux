@@ -12,7 +12,15 @@ for path in evdev.list_devices():
     device = evdev.InputDevice(path)
     try:
         caps = device.capabilities()
-        if evdev.ecodes.REL_X in caps.get(evdev.ecodes.EV_REL, []) and evdev.ecodes.BTN_LEFT in caps.get(evdev.ecodes.EV_KEY, []):
+        mouse = (evdev.ecodes.REL_X in caps.get(evdev.ecodes.EV_REL, []) and
+                 evdev.ecodes.REL_Y in caps.get(evdev.ecodes.EV_REL, []) and
+                 evdev.ecodes.BTN_LEFT in caps.get(evdev.ecodes.EV_KEY, []))
+        properties = subprocess.check_output(
+            ['udevadm', 'info', '--query=property', '--name=' + path], text=True).splitlines()
+        observer = ('ID_INPUT_KEYBOARD=1' in properties or 'ID_INPUT_TOUCHPAD=1' in properties)
+        # Match the explicit ACL recipients in install-device-access.sh. A
+        # udev retrigger alone does not reliably revoke manually added ACLs.
+        if not device.name.startswith('CrossGestures virtual ') and (mouse or observer):
             paths.append(path)
     finally:
         device.close()

@@ -44,6 +44,8 @@ namespace WGestures.App
         static GlobalHotKeyManager hotkeyMgr;
         static bool showSettingsOnStartup;
         static QuickPanelForm quickPanel;
+        static Win32MousePathTracker2 inputTracker;
+        static string lastInputHookNotice;
 
         //for adding hotkey
         static MenuItem menuItem_pause;
@@ -55,17 +57,31 @@ namespace WGestures.App
             var missing = RuntimeCapabilities.MissingRequired(capabilities);
             if (Array.Exists(args ?? new string[0], arg => arg == "--diagnose"))
             {
-                // API presence is not proof of hook delivery or permission to inject
-                // into elevated/secure desktops; native runtime tests cover those.
+                // Probe registration in this diagnostic process, without injecting
+                // keys or claiming that an existing app is receiving physical input.
+                Dictionary<string, object> inputHooks;
+                try { inputHooks = Win32MousePathTracker2.ProbeInputHooks(); }
+                catch (Exception error)
+                {
+                    inputHooks = new Dictionary<string, object> {
+                        { "initializationCompleted", false }, { "mouseHookInstalled", false },
+                        { "keyboardHookInstalled", false }, { "error", error.Message },
+                        { "remediation", "请退出旧版，在当前已解锁桌面重新启动 CrossGestures；若仍失败，请检查安全软件或组织策略的拦截记录。" }
+                    };
+                }
+                var hookRegistrationReady = (bool)inputHooks["initializationCompleted"] &&
+                    (bool)inputHooks["mouseHookInstalled"] &&
+                    (bool)inputHooks["keyboardHookInstalled"];
                 var report = Newtonsoft.Json.JsonConvert.SerializeObject(new {
                     backend = "win32", apiReady = missing.Length == 0,
                     capabilities, missing, interactiveSession = Environment.UserInteractive,
+                    probeScope = "diagnostic-process", hookRegistrationReady, inputHooks,
                     inputDelivery = "not-probed"
                 }, Newtonsoft.Json.Formatting.Indented);
                 Console.WriteLine(report);
                 var reportArg = Array.Find(args, arg => arg != null && arg.StartsWith("--output="));
                 if (reportArg != null) File.WriteAllText(reportArg.Substring(9), report);
-                Environment.ExitCode = missing.Length == 0 ? 0 : 3;
+                Environment.ExitCode = missing.Length == 0 && hookRegistrationReady ? 0 : 3;
                 return;
             }
             if (missing.Length != 0)
@@ -282,6 +298,7 @@ namespace WGestures.App
                 config.Set(ConfigKeys.AutoStart, true);
                 config.Set(ConfigKeys.PathTrackerTriggerButton, (int)(GestureTriggerButton.Right | GestureTriggerButton.X));
                 config.Set(ConfigKeys.MiddlePanelEnabled, true);
+                config.Set(ConfigKeys.CtrlPanelEnabled, true);
 
                 config.Save();
 
@@ -452,6 +469,7 @@ namespace WGestures.App
             configuredButtons &= ~GestureTriggerButton.Middle;
             pathTracker.TriggerButton = configuredButtons;
             pathTracker.MiddlePanelEnabled = panelEnabled;
+            pathTracker.CtrlPanelEnabled = config.Get(ConfigKeys.CtrlPanelEnabled, true);
             if (!configuredPanel.HasValue ||
                 (GestureTriggerButton)config.Get(ConfigKeys.PathTrackerTriggerButton,
                     GestureTriggerButton.Right) != configuredButtons)
@@ -504,6 +522,10 @@ namespace WGestures.App
                 }, null);
             };
             ConnectPanelDismissal(pathTracker, quickPanel, panelContext);
+            ConnectCtrlPanel(pathTracker, quickPanel, panelContext);
+            inputTracker = pathTracker;
+            pathTracker.InputHookStatusChanged += () => panelContext.Post(
+                state => NotifyInputHookStatus(), null);
             // 面板可见时只有中键专属；右键/X 键仅在指针位于面板表面（且
             // 不处于编辑/右键菜单状态）时让给面板——编辑对话框悬浮在面板
             // 上方，输入框里的手势必须照常可用。委托运行在钩子线程，只读
@@ -638,6 +660,20 @@ namespace WGestures.App
             }
 
             UpdateTray();
+            // Registration can complete before the tray exists. Check once here
+            // as well as on later hook state changes, including after upgrades.
+            NotifyInputHookStatus();
+        }
+
+        static void NotifyInputHookStatus()
+        {
+            if (trayIcon == null || inputTracker == null) return;
+            var notice = inputTracker.InputHookError;
+            if (notice == lastInputHookNotice) return;
+            lastInputHookNotice = notice;
+            if (string.IsNullOrEmpty(notice)) return;
+            trayIcon.Visible = true;
+            trayIcon.ShowBalloonTip(10000, "CrossGestures 输入监听", notice, ToolTipIcon.Warning);
         }
 
 #region event handlers
@@ -649,6 +685,25 @@ namespace WGestures.App
         static void menuItem_pause_Click(object sender, EventArgs eventArgs)
         {
             TogglePause();
+        }
+
+        internal static void ConnectCtrlPanel(Win32MousePathTracker2 tracker,
+            QuickPanelForm panel, SynchronizationContext context)
+        {
+            tracker.CtrlPanelToggleAllowed = () => panel.CanToggleFromKeyboard;
+            tracker.CtrlPanelRequested += point =>
+            {
+                // Capture before queueing, not inside the UI callback. An
+                // off/on, pause/resume or desktop transition invalidates every
+                // request from the previous generation without merging taps.
+                var generation = tracker.CtrlPanelGeneration;
+                context.Post(state =>
+                {
+                    if (!panel.IsDisposed && generation == tracker.CtrlPanelGeneration &&
+                        tracker.CtrlPanelInputActive && panel.CanToggleFromKeyboard)
+                        panel.ToggleAt(point);
+                }, null);
+            };
         }
 
         internal static void ConnectPanelDismissal(Win32MousePathTracker2 tracker,
@@ -749,6 +804,7 @@ namespace WGestures.App
                 (Win32MousePathTracker2)gestureParser.PathTracker, intentStore, gestureView, hotkeyMgr))
             {
                 settingsFormController.PanelAppearanceChanged += quickPanel.RefreshAppearance;
+                settingsFormController.PanelLayoutRestored += quickPanel.RefreshRestoredLayout;
                 //进程如果优先为Hight，设置窗口上执行手势会响应非常迟钝（原因不明）
                //using (var proc = Process.GetCurrentProcess()) proc.PriorityClass = ProcessPriorityClass.Normal;
                 settingsFormController.ShowDialog();
@@ -906,6 +962,7 @@ namespace WGestures.App
             {
                 Microsoft.Win32.SystemEvents.UserPreferenceChanged -= TrayThemeChanged;
                 trayContext = null;
+                inputTracker = null;
                 foreach (var disposable in componentsToDispose)
                 {
                     if (disposable != null) disposable.Dispose();

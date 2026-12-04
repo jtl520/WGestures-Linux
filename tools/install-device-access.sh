@@ -32,11 +32,15 @@ for path in evdev.list_devices():
     device = evdev.InputDevice(path)
     try:
         caps = device.capabilities()
-        if (not device.name.startswith('CrossGestures virtual ') and
-                evdev.ecodes.REL_X in caps.get(evdev.ecodes.EV_REL, []) and
-                evdev.ecodes.REL_Y in caps.get(evdev.ecodes.EV_REL, []) and
-                evdev.ecodes.BTN_LEFT in caps.get(evdev.ecodes.EV_KEY, [])):
-            subprocess.run(['setfacl', '-m', 'u:' + sys.argv[1] + ':rw', path], check=True)
+        mouse = (evdev.ecodes.REL_X in caps.get(evdev.ecodes.EV_REL, []) and
+                 evdev.ecodes.REL_Y in caps.get(evdev.ecodes.EV_REL, []) and
+                 evdev.ecodes.BTN_LEFT in caps.get(evdev.ecodes.EV_KEY, []))
+        properties = subprocess.check_output(
+            ['udevadm', 'info', '--query=property', '--name=' + path], text=True).splitlines()
+        observer = ('ID_INPUT_KEYBOARD=1' in properties or 'ID_INPUT_TOUCHPAD=1' in properties)
+        if not device.name.startswith('CrossGestures virtual ') and (mouse or observer):
+            permissions = ':rw' if mouse else ':r'
+            subprocess.run(['setfacl', '-m', 'u:' + sys.argv[1] + permissions, path], check=True)
     finally:
         device.close()
 PY

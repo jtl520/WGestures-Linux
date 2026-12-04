@@ -14,8 +14,13 @@ try {
     $app = Join-Path $root 'WGestures.App\bin\Release\CrossGestures.exe'
     $process = Start-Process $app -ArgumentList '--diagnose', "--output=`"$report`"" -PassThru -Wait
     if ($process.ExitCode -ne 0) { throw 'Native API capability probe failed' }
-    $data = Get-Content $report -Raw | ConvertFrom-Json
+    $data = Get-Content $report -Raw -Encoding UTF8 | ConvertFrom-Json
     if (!$data.apiReady -or !$data.capabilities.inputInjection) { throw 'Required Win32 APIs missing' }
+    if (!$data.hookRegistrationReady -or !$data.inputHooks.mouseHookInstalled -or
+        !$data.inputHooks.keyboardHookInstalled -or $data.probeScope -ne 'diagnostic-process' -or
+        $data.inputDelivery -ne 'not-probed') {
+        throw 'Diagnostics must verify temporary hook registration without claiming physical input delivery.'
+    }
 } finally {
     Remove-Item $output -Force -ErrorAction SilentlyContinue
 }

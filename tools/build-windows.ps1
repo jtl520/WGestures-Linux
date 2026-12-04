@@ -134,10 +134,10 @@ try {
     & $InnoCompilerPath @innoArguments 'packaging\windows\CrossGestures.iss'
     if ($LASTEXITCODE -ne 0) { throw 'Windows installer build failed.' }
 
-    $installer = Get-ChildItem -LiteralPath 'build\windows' `
-        -Filter 'CrossGestures-*-Windows-Setup.exe' |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
+    $app = Get-Item -LiteralPath 'WGestures.App\bin\Release\CrossGestures.exe'
+    $architectureSuffix = if ($TargetArchitecture -eq 'x64') { '-x64' } else { '' }
+    $installerName = 'CrossGestures-{0}{1}-Windows-Setup.exe' -f $app.VersionInfo.FileVersion, $architectureSuffix
+    $installer = Get-Item -LiteralPath (Join-Path 'build\windows' $installerName)
     & (Join-Path $PSScriptRoot 'Test-WindowsBuild.ps1') `
         -InstallerPath $installer.FullName
 

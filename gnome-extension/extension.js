@@ -119,7 +119,7 @@ export default class WGesturesExtension extends Extension {
                 this.EndGesture(); this._panel.close(); this._indicator._sync();
             });
         }
-        const methods = ['GetCapabilities', 'BeginGesture', 'MoveGesture', 'EndGesture', 'TogglePanel'];
+        const methods = ['GetCapabilities', 'BeginGesture', 'MoveGesture', 'EndGesture', 'TogglePanel', 'TogglePanelFromCtrl'];
         const xml = '<node><interface name="org.gnome.Shell.Extensions.CrossGestures">' +
             methods.map(name => `<method name="${name}"><arg type="s" direction="out"/></method>`).join('') +
             '<method name="ExecuteAction"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>' +
@@ -134,10 +134,13 @@ export default class WGesturesExtension extends Extension {
         if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
             return JSON.stringify({passthrough: true});
         const [x, y] = global.get_pointer();
-        const actor = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
+        let actor = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
         if (this._panel.containsActor(actor))
             return JSON.stringify({passthrough: true});
         this._panel.close();
+        // Closing the panel removes its outside-click shield. Pick again so
+        // an outside gesture still targets the actual window under the mouse.
+        actor = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
         // evdev withholds the gesture button, so clicking an unfocused window
         // does not give it focus. Resolve the picked surface's owning window
         // before drawing the overlay, then keep that target for this gesture.
@@ -167,6 +170,20 @@ export default class WGesturesExtension extends Extension {
 
     TogglePanel() {
         if (!Main.sessionMode.isLocked && !Main.sessionMode.isGreeter) {
+            const [x, y] = global.get_pointer();
+            this._panel.toggleAt(x, y);
+        }
+        return '{}';
+    }
+
+    TogglePanelFromCtrl() {
+        // The Ctrl observer runs in the input daemon. Recheck desktop state
+        // here because its request can arrive after pause/lock or an editor open.
+        if (!Main.sessionMode.isLocked && !Main.sessionMode.isGreeter &&
+            this._settings.get_boolean('enabled') && !this._settings.get_boolean('paused') &&
+            this._settings.get_boolean('ctrl-panel-enabled') && !this._gestureOpen &&
+            !this._panel._editing && !this._panel._dragging && !this._panel._pressedTile &&
+            !this._panel._itemMenu?.isOpen) {
             const [x, y] = global.get_pointer();
             this._panel.toggleAt(x, y);
         }

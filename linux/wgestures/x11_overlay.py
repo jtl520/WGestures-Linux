@@ -170,18 +170,19 @@ class GestureOverlay(object):
         context.set_operator(cairo.OPERATOR_OVER)
         if len(self.points) < 2:
             return False
-        color_key = "path-color" if self.valid else "invalid-path-color"
-        color = self._parse_color(self.settings.get(color_key))
-        context.set_source_rgba(color.red, color.green, color.blue,
-                                color.alpha * self.opacity)
-        context.set_line_width(float(self.settings.get("path-width")))
-        context.set_line_cap(cairo.LINE_CAP_ROUND)
-        context.set_line_join(cairo.LINE_JOIN_ROUND)
-        first = self.points[0]
-        context.move_to(first[0] - self.origin_x, first[1] - self.origin_y)
-        for x, y in self.points[1:]:
-            context.line_to(x - self.origin_x, y - self.origin_y)
-        context.stroke()
+        if self.settings.get("show-path"):
+            color_key = "path-color" if self.valid else "invalid-path-color"
+            color = self._parse_color(self.settings.get(color_key))
+            context.set_source_rgba(color.red, color.green, color.blue,
+                                    color.alpha * self.opacity)
+            context.set_line_width(float(self.settings.get("path-width")))
+            context.set_line_cap(cairo.LINE_CAP_ROUND)
+            context.set_line_join(cairo.LINE_JOIN_ROUND)
+            first = self.points[0]
+            context.move_to(first[0] - self.origin_x, first[1] - self.origin_y)
+            for x, y in self.points[1:]:
+                context.line_to(x - self.origin_x, y - self.origin_y)
+            context.stroke()
         if self.label and self.settings.get("show-command-name"):
             x, y = self.points[-1]
             layout = PangoCairo.create_layout(context)

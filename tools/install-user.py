@@ -38,6 +38,12 @@ shutil.copytree(root / 'linux', runtime, ignore=shutil.ignore_patterns('__pycach
 shutil.copy2(root / 'gnome-extension/defaults/panel-skins.json',
              runtime / 'defaults/panel-skins.json')
 shutil.copytree(root / 'settings-ui', runtime / 'settings-ui')
+# Keep the permission repair command usable after moving/removing this checkout.
+for resource in ('tools/install-device-access.sh',
+                 'packaging/linux/70-crossgestures-input.rules'):
+    destination = runtime / resource
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(root / resource, destination)
 shutil.copytree(root / 'gnome-extension', extension, ignore=shutil.ignore_patterns('tests'))
 subprocess.run(['glib-compile-schemas', str(extension / 'schemas')], check=True)
 binary.parent.mkdir(parents=True, exist_ok=True)
@@ -60,3 +66,7 @@ if os.environ.get("XDG_CURRENT_DESKTOP", "").lower().find("gnome") >= 0:
 print('Installed user build: ' + str(binary))
 print('Rollback backup: ' + str(backup))
 print('Enable: ' + str(binary) + ' --enable')
+from wgestures.device_access import installation_keyboard_notice
+notice = installation_keyboard_notice()
+if notice:
+    print('安装检查：' + notice)

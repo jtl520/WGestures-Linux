@@ -44,7 +44,9 @@ internal static class WindowsSharedSettingsSmoke
         Environment.SetEnvironmentVariable("CROSSGESTURES_USER_DATA_DIRECTORY", data);
         Environment.SetEnvironmentVariable("CROSSGESTURES_SKIP_AUTOSTART", "1");
         Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
-        var app = Assembly.LoadFrom(Path.Combine(Application.StartupPath, "CrossGestures.exe"));
+        var applicationPath = Path.Combine(Application.StartupPath, "CrossGestures.exe");
+        if (!File.Exists(applicationPath)) applicationPath = Path.Combine(Application.StartupPath, "WGestures.exe");
+        var app = Assembly.LoadFrom(applicationPath);
         VerifyBrandingResources(app);
         var configPath = Path.Combine(data, "config.plist");
         var gesturesPath = Path.Combine(data, "gestures.wg2");
@@ -72,6 +74,26 @@ internal static class WindowsSharedSettingsSmoke
             Check(((JArray)Snapshot()["profiles"][0]["gestures"]).Count == 4, "Default gestures missing");
             Check((string)Snapshot()["settings"]["panel-skin"] == "system", "Old preferences must follow the system");
             Check(((JArray)Snapshot()["capabilities"]["panelSkins"]).Count == 7, "Skin choices missing");
+            Check((bool)Snapshot()["settings"]["ctrl-panel-enabled"], "Ctrl panel fallback must default on");
+            Check(!string.IsNullOrEmpty((string)Snapshot()["capabilities"]["ctrlPanelNotice"]),
+                "An enabled Ctrl entry without installed hooks must explain why it is unavailable");
+            foreach (var value in new[] { false, true })
+            {
+                Change("setting", new JObject { { "key", "ctrl-panel-enabled" }, { "value", value } });
+                Check(tracker.CtrlPanelEnabled == value && (bool)Snapshot()["settings"]["ctrl-panel-enabled"] == value,
+                    "Ctrl panel preference did not reach the input tracker");
+                Check(new PlistConfig(configPath).Get<bool>("CtrlPanelEnabled") == value,
+                    "Ctrl panel preference was not saved");
+                Check(!string.IsNullOrEmpty((string)Snapshot()["capabilities"]["ctrlPanelNotice"]) == value,
+                    "Ctrl availability notice must follow the independent Ctrl entry setting");
+            }
+            foreach (var invalid in new JToken[] { JValue.CreateNull(), new JValue("true"), new JValue(1) })
+            {
+                bool rejectedCtrl = false;
+                try { Change("setting", new JObject { { "key", "ctrl-panel-enabled" }, { "value", invalid } }); }
+                catch (ArgumentException) { rejectedCtrl = true; }
+                Check(rejectedCtrl && tracker.CtrlPanelEnabled, "Invalid Ctrl panel preference was accepted");
+            }
             var skinNotifications = 0;
             controllerType.GetEvent("PanelAppearanceChanged").AddEventHandler(controller, new Action(() => skinNotifications++));
             foreach (var skin in new[] { "frost", "graphite", "navy", "cream", "celadon", "violet", "system" })
@@ -161,13 +183,7 @@ internal static class WindowsSharedSettingsSmoke
             Change("screenActionSave", new JObject { { "index", 2 }, { "action", cornerAction } });
             Check(JToken.DeepEquals(Snapshot()["screenActions"][2], cornerAction), "Screen action fields were lost");
             Change("screenActionSave", new JObject { { "index", 2 }, { "action", cornerBefore } });
-            var fullBackup = Path.Combine(output, "settings.wgb");
-            Call("ExportFull", fullBackup);
-            var fullPreview = (JObject)Call("PrepareFullImport", fullBackup);
-            Change("fullImportApply", new JObject { { "token", fullPreview["token"] } });
-            bool consumedFullImport = false;
-            try { Change("fullImportApply", new JObject { { "token", fullPreview["token"] } }); } catch (ArgumentException) { consumedFullImport = true; }
-            Check(consumedFullImport, "Complete-backup preview token was reusable");
+            VerifyFullBackup(data, configPath, gesturesPath);
             var portable = Path.Combine(output, "settings.cgestures");
             Call("Export", portable, "global");
             var preview = (JObject)Call("PrepareImport", portable);
@@ -195,6 +211,57 @@ internal static class WindowsSharedSettingsSmoke
             ((IDisposable)controller).Dispose(); view.Dispose(); hotkeys.Dispose(); tracker.Dispose();
         }
         return result;
+    }
+
+    private static void VerifyFullBackup(string data, string configPath, string gesturesPath)
+    {
+        var panel = Path.Combine(data, "panel-v1.json");
+        var slots = new JArray(Enumerable.Range(0, 16).Select(i => (JToken)JValue.CreateNull()));
+        slots[6] = new JObject { ["id"] = "saved-site", ["type"] = "url", ["target"] = "https://example.com", ["label"] = "Saved site" };
+        var saved = new JObject { ["schemaVersion"] = 2, ["activePageId"] = "saved",
+            ["pages"] = new JArray(new JObject { ["id"] = "saved", ["name"] = "Saved page", ["slots"] = slots }) };
+        File.WriteAllText(panel, saved.ToString());
+        var full = Path.Combine(output, "settings.wgb");
+        Call("ExportFull", full);
+        var preview = (JObject)Call("PrepareFullImport", full);
+        var token = (string)preview["token"];
+        var future = "{\"schemaVersion\":800,\"pages\":[]}";
+        File.WriteAllText(panel, future);
+        var beforeConfig = File.ReadAllBytes(configPath);
+        var beforeGestures = File.ReadAllBytes(gesturesPath);
+        bool rejected = false;
+        try { Change("fullImportApply", new JObject { ["token"] = token }); } catch (NotSupportedException) { rejected = true; }
+        Check(rejected && File.ReadAllText(panel) == future && beforeConfig.SequenceEqual(File.ReadAllBytes(configPath))
+                && beforeGestures.SequenceEqual(File.ReadAllBytes(gesturesPath)), "Failed panel restore modified other settings");
+        File.Delete(panel);
+        Change("fullImportApply", new JObject { ["token"] = token });
+        var restored = JObject.Parse(File.ReadAllText(panel));
+        Check((string)restored["activePageId"] == "saved" && (string)restored["pages"][0]["slots"][6]["id"] == "saved-site",
+            "Full backup failed to restore the active page and slot");
+        bool consumed = false;
+        try { Change("fullImportApply", new JObject { ["token"] = token }); } catch (ArgumentException) { consumed = true; }
+        Check(consumed, "Complete-backup preview token was reusable");
+
+        // Produce a historical two-member archive through the original archive API.
+        var legacy = Path.Combine(output, "legacy-panel-less.wgb");
+        File.Delete(legacy);
+        var library = Assembly.LoadFrom(Path.Combine(Application.StartupPath, "NativeMultiFileArchiveLib.dll"));
+        var archiveType = library.GetType("NativeMultiFileArchiveLib.StreamingArchiveFile", true);
+        var fileType = library.GetType("NativeMultiFileArchiveLib.ArchiveFile", true);
+        var archive = Activator.CreateInstance(archiveType, legacy);
+        foreach (var path in new[] {configPath, gesturesPath})
+            archiveType.GetMethod("AddFile").Invoke(archive, new[] { Activator.CreateInstance(fileType, path) });
+        foreach (var present in new[] {true, false})
+        {
+            File.WriteAllText(panel + ".bak", future);
+            if (!present) File.Delete(panel);
+            var primary = present ? File.ReadAllBytes(panel) : null;
+            var backup = File.ReadAllBytes(panel + ".bak");
+            var oldPreview = (JObject)Call("PrepareFullImport", legacy);
+            Change("fullImportApply", new JObject { ["token"] = oldPreview["token"] });
+            Check(File.Exists(panel) == present && (!present || primary.SequenceEqual(File.ReadAllBytes(panel))) &&
+                  backup.SequenceEqual(File.ReadAllBytes(panel + ".bak")), "Legacy restore altered the existing panel files");
+        }
     }
 
     private static void VerifyAdvancedActions(JsonGestureIntentStore store, string gesturesPath)
@@ -244,6 +311,18 @@ internal static class WindowsSharedSettingsSmoke
             for (int i = 0; i < 100 && await web.CoreWebView2.ExecuteScriptAsync("window.__fontsReady === true") != "true"; i++) await Task.Delay(50);
             Check(await web.CoreWebView2.ExecuteScriptAsync("Array.from(document.fonts).some(f=>f.family.includes('CrossGestures UI') && f.status==='loaded')") == "true", "Bundled UI font did not load");
             Check(await web.CoreWebView2.ExecuteScriptAsync("(()=>{const icon=document.querySelector('img.brand-icon');return !!icon && icon.complete && icon.naturalWidth>0;})()") == "true", "Shared application icon did not load");
+            foreach (var enabled in new[] { false, true })
+            {
+                await web.CoreWebView2.ExecuteScriptAsync("(()=>{const c=document.querySelector('input[aria-label=\"单击 Ctrl 切换面板\"]');c.checked=" + (enabled ? "true" : "false") + ";c.dispatchEvent(new Event('change'));})()");
+                for (int i = 0; i < 100 && await web.CoreWebView2.ExecuteScriptAsync("!busy") != "true"; i++) await Task.Delay(50);
+                Check(await web.CoreWebView2.ExecuteScriptAsync("(()=>{const hint=document.querySelector('[data-setting=ctrl-panel-enabled] .setting-description');return hint.textContent === (state.capabilities.ctrlPanelNotice || '按一次显示，再按一次关闭；组合键不触发。');})()") == "true",
+                    "Ctrl availability hint did not refresh after changing the setting");
+            }
+            var inventoryScript = Environment.GetEnvironmentVariable("CROSSGESTURES_SETTINGS_INVENTORY_SCRIPT");
+            if (!String.IsNullOrEmpty(inventoryScript)) {
+                var inventory = JObject.Parse(await web.CoreWebView2.ExecuteScriptAsync(File.ReadAllText(inventoryScript)));
+                File.WriteAllText(Path.Combine(output, "settings-inventory.json"), inventory.ToString());
+            }
             await Capture(web, "windows-general.png");
             Check(await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('select[aria-label=面板皮肤]').options.length") == "7", "Skin picker did not render");
             await web.CoreWebView2.ExecuteScriptAsync("(()=>{const s=document.querySelector('select[aria-label=面板皮肤]');s.value='violet';s.dispatchEvent(new Event('change'));})()");
@@ -261,23 +340,48 @@ internal static class WindowsSharedSettingsSmoke
             await Task.Delay(250);
             Check(await web.CoreWebView2.ExecuteScriptAsync("document.querySelectorAll('.gesture-item').length") == "4", "Shared gesture list did not render");
             await Capture(web, "windows-gestures.png");
+            await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('.toolbar .primary').click()");
+            Check(await web.CoreWebView2.ExecuteScriptAsync(@"(()=>{
+                const type = document.querySelector('#dialog-body select[aria-label=动作类型]');
+                const values = Array.from(type.options, option => option.value);
+                return values.join(',') === 'ShortcutAction,CopyAction,PasteAction,WindowAction,CommandAction,LaunchAction,PauseAction,NoopAction'
+                    && !document.querySelector('#dialog-body input[type=checkbox]');
+            })()") == "true", "Gesture creation must offer only the shared actions and trigger controls");
             await web.CoreWebView2.ExecuteScriptAsync(@"
-                document.querySelector('.toolbar .primary').click();
                 document.querySelector('#dialog-body input').value='WebView test';
                 document.querySelectorAll('#dialog-body select')[0].value='x2';
                 document.querySelectorAll('.direction-tools button')[6].click();
-                document.querySelector('#dialog-body select[aria-label=动作类型]').value='NoopAction';
+                document.querySelector('#dialog-body select[aria-label=动作类型]').value='CommandAction';
                 document.querySelector('#dialog-body select[aria-label=动作类型]').dispatchEvent(new Event('change'));
+                document.querySelector('#dialog-body textarea').value='echo ui-test';
                 document.querySelector('#dialog-form').requestSubmit();
             ");
             for (int i = 0; i < 100 && await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('#modal').hidden") != "true"; i++) await Task.Delay(50);
             Check(await web.CoreWebView2.ExecuteScriptAsync("state.profiles[0].gestures.length") == "5", "Native WebView save failed");
+            var commandAction = ((JArray)Snapshot()["profiles"][0]["gestures"]).First(g => (string)g["name"] == "WebView test")["action"];
+            Check((string)commandAction["type"] == "CmdAction" && (string)commandAction["command"] == "echo ui-test",
+                "Shared command did not save using the Windows command backend");
             await web.CoreWebView2.ExecuteScriptAsync(@"
                 const testGesture=state.profiles[0].gestures.find(g=>g.name==='WebView test');
                 mutate('gestureDelete',{profileId:'global',id:testGesture.id});
             ");
             for (int i = 0; i < 100 && await web.CoreWebView2.ExecuteScriptAsync("state.profiles[0].gestures.length") != "4"; i++) await Task.Delay(50);
             Check(await web.CoreWebView2.ExecuteScriptAsync("state.profiles[0].gestures.length") == "4", "Native WebView delete failed");
+            var legacy = new JObject { { "type", "ScriptAction" }, { "command", "return 1" }, { "initScript", "value = 1" },
+                { "handleModifiers", true }, { "gestureRecognizedScript", "return 3" }, { "modifierTriggeredScript", "value = value + 1" }, { "gestureEndedScript", "value = nil" } };
+            Change("gestureSave", new JObject { { "profileId", "global" }, { "name", "Existing script" }, { "button", "x1" },
+                { "directions", new JArray() }, { "modifier", 3 }, { "executeOnModifier", true }, { "action", legacy } });
+            await web.CoreWebView2.ExecuteScriptAsync("rpc('snapshot').then(s=>{setState(s);editGesture(s.profiles[0].gestures.find(g=>g.name==='Existing script'));})");
+            for (int i = 0; i < 100 && await web.CoreWebView2.ExecuteScriptAsync("!document.querySelector('#modal').hidden") != "true"; i++) await Task.Delay(50);
+            Check(await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('#dialog-body select[aria-label=动作类型]').value === 'existing'") == "true",
+                "A legacy action should be preserved by default");
+            await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('#dialog-body input').value='Renamed script';document.querySelector('#dialog-form').requestSubmit()");
+            for (int i = 0; i < 100 && await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('#modal').hidden") != "true"; i++) await Task.Delay(50);
+            var renamed = ((JArray)Snapshot()["profiles"][0]["gestures"]).First(g => (string)g["name"] == "Renamed script");
+            Check(JToken.DeepEquals(legacy, renamed["action"]) && (int)renamed["modifier"] == 3 &&
+                (bool)renamed["executeOnModifier"] && ((JArray)renamed["directions"]).Count == 0,
+                "Renaming a modifier-only legacy gesture changed its command or trigger");
+            Change("gestureDelete", new JObject { { "profileId", "global" }, { "id", renamed["id"] } });
             await web.CoreWebView2.ExecuteScriptAsync("editGesture(state.profiles[0].gestures[0])");
             await Task.Delay(200); await Capture(web, "windows-edit-gesture.png");
             await web.CoreWebView2.ExecuteScriptAsync("closeDialog();document.querySelector('[data-page=general]').click()");

@@ -5,8 +5,10 @@ import copy
 import hashlib
 import json
 import math
+import os
 import re
 import uuid
+from contextlib import ExitStack
 
 from .autostart import set_session_autostart
 from . import __version__
@@ -14,6 +16,7 @@ from .config import ACTION_TYPES, WINDOW_OPERATIONS, create_default_config, norm
 from .gesture import DIRECTIONS, GestureRecognizer, gesture_key
 from .portable import export_portable_config, import_config
 from .settings import DEFAULTS, Settings
+from .panel import PanelStore, normalize_panel
 from .panel_skins import SKINS, SKIN_CHOICES
 from .shortcut import normalize_accelerator, display_accelerator
 from .storage import ConfigStore
@@ -26,10 +29,13 @@ NUMBERS = {"direction-mode": (4, 8), "start-threshold": (2, 100),
 
 
 class SettingsService(object):
-    def __init__(self, store=None, settings=None):
+    def __init__(self, store=None, settings=None, panel_store=None, activate_backend=None):
         self.store = store or ConfigStore()
         self.settings = settings or Settings()
+        self.panel_store = panel_store or PanelStore()
+        self.activate_backend = activate_backend
         self.pending_import = None
+        self.pending_full_import = None
 
     def _config(self):
         return self.store.load()["config"]
@@ -73,11 +79,16 @@ class SettingsService(object):
                         # normal import/save paths reject it before persistence.
                         pass
                 gesture["editable"] = gesture["button"] != "middle"
+        capabilities = {"actions": list(ACTION_TYPES), "operations": list(WINDOW_OPERATIONS),
+                        "matchers": list(MATCHERS), "reorder": True, "legacy": False, "fullBackup": True,
+                        "panelSkins": SKIN_CHOICES}
+        if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
+            from .evdev_backend import probe_evdev
+            probe = probe_evdev()
+            if not probe.get("ctrlPanelAvailable"):
+                capabilities["ctrlPanelNotice"] = probe.get("ctrlPanelError") or "Ctrl 入口需要可读取的键盘设备。"
         return {"platform": "Ubuntu / Linux", "version": __version__, "revision": self._revision(config),
-                "settings": self._values(), "profiles": profiles,
-                "capabilities": {"actions": list(ACTION_TYPES), "operations": list(WINDOW_OPERATIONS),
-                                 "matchers": list(MATCHERS), "reorder": True, "legacy": False,
-                                 "panelSkins": SKIN_CHOICES}}
+                "settings": self._values(), "profiles": profiles, "capabilities": capabilities}
 
     def _save(self, config):
         used = set(g["actionId"] for p in self._profiles(config) for g in p["gestures"])
@@ -88,7 +99,8 @@ class SettingsService(object):
         self.store.save(normalized["config"])
         self.settings.bump_revision()
 
-    def _set(self, key, value):
+    @staticmethod
+    def _validate_setting(key, value):
         if key not in DEFAULTS or key == "config-revision":
             raise ValueError("未知设置项。")
         if isinstance(DEFAULTS[key], bool):
@@ -110,16 +122,38 @@ class SettingsService(object):
             if not isinstance(value, str) or value not in ["system"] + list(SKINS):
                 raise ValueError("未知面板皮肤。")
         elif key == "trigger-buttons":
-            if not isinstance(value, list) or len(set(value)) != len(value) or any(b not in ("right", "x1", "x2") for b in value):
+            if not isinstance(value, list) or any(b not in ("right", "x1", "x2") for b in value) or len(set(value)) != len(value):
                 raise ValueError("触发按钮无效。")
-        if ((key == "trigger-buttons" and not value and not self.settings.get("middle-panel-enabled")) or
-                (key == "middle-panel-enabled" and not value and not self.settings.get("trigger-buttons"))):
-            raise ValueError("请至少保留一个手势按钮或中键面板。")
+        return value
+
+    def _write_setting(self, key, value):
         if key == "autostart-enabled":
             set_session_autostart(value)
         self.settings.set(key, value)
         if self.settings.get(key) != value:
             raise ValueError("设置未能写入，请检查 GSettings 权限。")
+
+    def _set(self, key, value):
+        value = self._validate_setting(key, value)
+        entrances = ("trigger-buttons", "middle-panel-enabled", "ctrl-panel-enabled")
+        if key in entrances and not any(value if name == key else self.settings.get(name)
+                                        for name in entrances):
+            raise ValueError("请至少保留一个手势按钮或面板入口。")
+        # Explicitly resuming from the old disabled state may also need to
+        # start the input daemon and re-enable the GNOME extension.
+        if key == "paused" and not value and not self.settings.get("enabled"):
+            previous_pause = self.settings.get("paused")
+            try:
+                self._write_setting("paused", False)
+                if self.activate_backend:
+                    self.activate_backend()
+                self._write_setting("enabled", True)
+            except Exception:
+                self._write_setting("enabled", False)
+                self._write_setting("paused", previous_pause)
+                raise
+        else:
+            self._write_setting(key, value)
 
     def mutate(self, method, params):
         config = self._config()
@@ -127,6 +161,9 @@ class SettingsService(object):
             raise ValueError("配置已在其他窗口中修改，请刷新后重试。")
         if method == "setting":
             self._set(params.get("key"), params.get("value"))
+            return {"snapshot": self.snapshot()}
+        if method == "fullImportApply":
+            self._restore_full_backup(params.get("token"), config)
             return {"snapshot": self.snapshot()}
         if method.startswith("gesture"):
             profile = self._profile(config, params.get("profileId"))
@@ -200,8 +237,13 @@ class SettingsService(object):
             field = "command" if action["type"] == "CommandAction" else "target"
             if not isinstance(action.get(field), str) or not action[field].strip():
                 raise ValueError("动作内容不能为空。")
-        # Always allocate an action for this gesture. Imported gestures may share an action.
-        action.update({"id": "action-" + uuid.uuid4().hex, "name": name, "enabled": True})
+        # Imported gestures may share an action. Fork it for this edit while keeping
+        # its enabled state, which is not exposed in the shared gesture editor.
+        enabled = True
+        if existing:
+            original = next(item for item in config["actions"] if item["id"] == existing["actionId"])
+            enabled = original["enabled"]
+        action.update({"id": "action-" + uuid.uuid4().hex, "name": name, "enabled": enabled})
         config["actions"].append(action)
         gesture = existing if existing is not None else {"id": "gesture-" + uuid.uuid4().hex, "enabled": True}
         gesture.update({"name": name, "button": button, "directions": directions, "actionId": action["id"]})
@@ -213,15 +255,16 @@ class SettingsService(object):
         if not name or len(name) > 120:
             raise ValueError("请填写应用名称。")
         matchers = params.get("matchers")
-        if not isinstance(matchers, list) or not matchers:
+        profile = self._profile(config, params["id"]) if params.get("id") else None
+        unbound = profile and profile.get("legacyExecutablePath") and not profile["matchers"]
+        if not isinstance(matchers, list) or (not matchers and not unbound):
             raise ValueError("请填写至少一个应用匹配条件。")
         for matcher in matchers:
             if not isinstance(matcher, dict) or matcher.get("type") not in MATCHERS or not isinstance(matcher.get("value"), str) or not matcher["value"].strip():
                 raise ValueError("应用匹配条件无效。")
             matcher["value"] = matcher["value"].strip()
-        if len(set(m["type"] for m in matchers)) != len(matchers):
-            raise ValueError("同一匹配类型只能填写一次。")
-        profile = self._profile(config, params["id"]) if params.get("id") else None
+        if len({(m["type"], m["value"].lower()) for m in matchers}) != len(matchers):
+            raise ValueError("应用匹配条件重复。")
         if profile and profile["id"] == "global":
             raise ValueError("全局配置不使用应用匹配条件。")
         for other in config["profiles"]:
@@ -236,6 +279,64 @@ class SettingsService(object):
             profile = {"id": "profile-" + uuid.uuid4().hex, "gestures": []}
             config["profiles"].append(profile)
         profile.update({"name": name, "enabled": params["enabled"], "inheritGlobal": params["inheritGlobal"], "matchers": matchers})
+
+    def export_full(self):
+        backup = {"format": "CrossGestures/Linux", "version": 1, "settings": self._values(),
+                  "gestures": self._config(), "panel": self.panel_store.load()["config"]}
+        return json.dumps(backup, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+
+    def prepare_full_import(self, text):
+        self.pending_full_import = None
+        backup = json.loads(text)
+        if (not isinstance(backup, dict) or backup.get("format") != "CrossGestures/Linux" or
+                type(backup.get("version")) is not int or backup["version"] != 1):
+            raise ValueError("请选择受支持的 Linux 完整备份。")
+        settings = backup.get("settings")
+        if not isinstance(settings, dict) or set(settings) != set(DEFAULTS) - {"config-revision"}:
+            raise ValueError("备份中的常规设置不完整或版本不兼容。")
+        for key, value in settings.items():
+            settings[key] = self._validate_setting(key, value)
+        if not any(settings[key] for key in ("trigger-buttons", "middle-panel-enabled", "ctrl-panel-enabled")):
+            raise ValueError("备份必须保留至少一个手势按钮或面板入口。")
+        for key, normalize in (("gestures", normalize_config), ("panel", normalize_panel)):
+            raw = backup.get(key)
+            if not isinstance(raw, dict) or type(raw.get("schemaVersion")) is not int:
+                raise ValueError("备份缺少有效的手势或面板配置。")
+            result = normalize(raw)
+            if result["warnings"] or result["config"] != raw:
+                raise ValueError("备份包含不完整或无法还原的手势或面板配置。")
+        token = uuid.uuid4().hex
+        self.pending_full_import = (token, backup, self._revision(self._config()), self.panel_store.load()["config"])
+        gestures = sum(len(profile["gestures"]) for profile in self._profiles(backup["gestures"]))
+        return {"token": token, "message": "将替换当前常规设置、全部手势及快捷面板。备份含 {0} 个手势、{1} 个应用配置、{2} 个面板页面。".format(
+            gestures, len(backup["gestures"]["profiles"]), len(backup["panel"]["pages"]))}
+
+    def _restore_full_backup(self, token, current_config):
+        if not self.pending_full_import or token != self.pending_full_import[0]:
+            raise ValueError("恢复预览已失效，请重新选择文件。")
+        _, backup, revision, previous_panel = self.pending_full_import
+        with self.panel_store._locked(), ExitStack() as undo:
+            if revision != self._revision(current_config) or previous_panel != self.panel_store.load()["config"]:
+                raise ValueError("预览后配置已变化，请重新选择备份。")
+            if current_config != backup["gestures"]:
+                self.store.save(backup["gestures"])
+                undo.callback(self.store.save, current_config, create_backup=False)
+            if previous_panel != backup["panel"]:
+                self.panel_store.save(backup["panel"])
+                undo.callback(self.panel_store.save, previous_panel, create_backup=False)
+            # Enable the replacement input route before disabling the old one.
+            activate = backup["settings"]["enabled"] and not self.settings.get("enabled")
+            ordered = sorted(backup["settings"].items(), key=lambda item: not bool(item[1]))
+            for key, value in ordered:
+                old_value = self.settings.get(key)
+                if old_value != value:
+                    undo.callback(self._write_setting, key, old_value)
+                    self._write_setting(key, value)
+            if activate and self.activate_backend:
+                self.activate_backend()
+            self.settings.bump_revision()
+            undo.pop_all()
+        self.pending_full_import = None
 
     def export(self, identity):
         config = self._config()

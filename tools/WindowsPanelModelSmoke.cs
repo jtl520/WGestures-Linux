@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Linq;
+using System.Diagnostics;
+using System.Reflection;
+using System.Threading;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using WGestures.App.QuickPanel;
@@ -24,6 +27,17 @@ internal static class WindowsPanelModelSmoke
 
     public static int Main(string[] args)
     {
+        if (args.Length == 3 && args[0] == "--update-worker")
+        {
+            var workerStore = new PanelStore(args[1]);
+            for (var i = 0; i < int.Parse(args[2]); i++) workerStore.Update(config =>
+            {
+                Thread.Sleep(5);
+                var id = "worker-" + Guid.NewGuid().ToString("N");
+                config.Pages.Add(PanelConfig.NewPage(id, id));
+            });
+            return 0;
+        }
         var directory = args.Length == 1 ? args[0] : Path.Combine(
             Path.GetTempPath(), "crossgestures-panel-model-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -64,6 +78,7 @@ internal static class WindowsPanelModelSmoke
                    advancedCopy.WorkingDirectory == @"C:\Windows" &&
                    advancedCopy.RunAsAdministrator && advancedCopy.ActivateIfRunning,
                 "advanced options must survive cloning");
+            CommandCases(directory);
 
             var oversized = PanelConfig.Empty();
             oversized.Slots.Add(new PanelItem {
@@ -160,6 +175,7 @@ internal static class WindowsPanelModelSmoke
             try { store.Save(empty, false); } catch (NotSupportedException) { rejectedFuture = true; }
             Assert(rejectedFuture && futureBytes.SequenceEqual(File.ReadAllBytes(path)), "a stale UI must not overwrite future schema on save");
 
+            TransferCases(directory);
             Console.WriteLine("Windows panel model checks passed.");
             return 0;
         }
@@ -168,4 +184,131 @@ internal static class WindowsPanelModelSmoke
             try { Directory.Delete(directory, true); } catch { }
         }
     }
+    private static void CommandCases(string directory)
+    {
+        string reason;
+        var item = new PanelItem { Type = PanelItemTypes.Command, Target = "  Write-Output {file}\n",
+            CommandFile = @"C:\资料\space ' & % ! $.txt", WorkingDirectory = @"C:\工作目录", KeepTerminalOpen = false };
+        Assert(PanelConfig.TryValidate(item, out reason), "command validation failed: " + reason);
+        Assert(item.Clone().CommandFile == item.CommandFile && !item.Clone().KeepTerminalOpen, "command clone lost file or false option");
+        var config = PanelConfig.Empty(); config.Slots[0] = item;
+        var normalized = PanelConfig.Normalize(config).Slots[0];
+        Assert(normalized.Target == item.Target && normalized.CommandFile == item.CommandFile &&
+            normalized.WorkingDirectory == item.WorkingDirectory && !normalized.KeepTerminalOpen && normalized.Label == "运行命令",
+            "command normalization changed raw fields or defaults");
+        foreach(var template in new[]{"Write-Output {file}","Write-Output prefix{file}"}) {
+            var editable = PanelConfig.Empty(); editable.Slots[0] = new PanelItem { Type = PanelItemTypes.Command, Target = template };
+            Assert(PanelConfig.Normalize(editable).Slots[0] != null,"A template needing correction was discarded while loading");
+        }
+        foreach(var invalid in new[] { "", "  ", "Write-Output \0" }) {
+            var changed = item.Clone(); changed.Target = invalid;
+            Assert(!PanelConfig.TryValidate(changed, out reason), "invalid command accepted");
+        }
+        foreach(var invalid in new[] { "relative.txt", @"C:relative.txt", @"\rooted-but-relative.txt", "bad\0file" }) {
+            var changed = item.Clone(); changed.CommandFile = invalid;
+            Assert(!PanelConfig.TryValidate(changed, out reason), "invalid command file accepted");
+            changed = item.Clone(); changed.WorkingDirectory = invalid;
+            Assert(!PanelConfig.TryValidate(changed, out reason), "invalid command working directory accepted");
+        }
+        var defaulted = JsonConvert.DeserializeObject<PanelItem>("{\"type\":\"command\",\"target\":\"Get-Date\"}");
+        Assert(defaulted.KeepTerminalOpen, "missing terminal option must default true");
+        foreach(var invalid in new[] { "null", "3", "\"false\"", "{}" }) {
+            var fallback = JsonConvert.DeserializeObject<PanelItem>("{\"type\":\"command\",\"target\":\"Get-Date\",\"keepTerminalOpen\":" + invalid + "}");
+            Assert(fallback.KeepTerminalOpen, "invalid terminal option must default true");
+        }
+        var store = new PanelStore(Path.Combine(directory, "command.json")); store.Save(config, false);
+        var saved = store.Load().Slots[0];
+        Assert(saved.Target == item.Target && saved.CommandFile == item.CommandFile && !saved.KeepTerminalOpen,
+            "command persistence lost exact fields");
+        config = store.Load(); config.Pages.Add(PanelConfig.NewPage("command-page", "Command"));
+        var source = PanelTransfer.Capture(config, "page-1", 0); var target = PanelTransfer.Capture(config, "command-page", 1);
+        PanelTransfer.Paste(config, source, target, false);
+        Assert(SameFields(config.Pages[1].Slots[1], saved), "command copy lost fields");
+        source = PanelTransfer.Capture(config, "command-page", 1); target = PanelTransfer.Capture(config, "page-1", 2);
+        PanelTransfer.Paste(config, source, target, true);
+        Assert(config.Pages[1].Slots[1] == null && SameFields(config.Slots[2], saved), "command cut lost fields");
+    }
+
+    private static bool SameFields(PanelItem left, PanelItem right)
+    {
+        var a = JObject.FromObject(left); var b = JObject.FromObject(right);
+        a.Remove("id"); b.Remove("id"); return JToken.DeepEquals(a, b);
+    }
+
+    private static void TransferCases(string directory)
+    {
+        var path = Path.Combine(directory, "transfer.json");
+        var store = new PanelStore(path);
+        var config = PanelConfig.Empty();
+        config.Pages.Add(PanelConfig.NewPage("page-2", "Second"));
+        var original = new PanelItem { Id = "original", Type = PanelItemTypes.Application,
+            Label = "全部属性", Target = @"C:\Windows\notepad.exe", Description = "Description",
+            Arguments = "--value \"含空格\"", WorkingDirectory = @"C:\Windows",
+            RunAsAdministrator = true, ActivateIfRunning = true, Browser = @"C:\browser.exe" };
+        config.Slots[0] = original.Clone();
+        config.Slots[1] = new PanelItem { Id = "other", Label = "Other", Type = PanelItemTypes.Url, Target = "https://example.com" };
+        store.Save(config);
+        var source = PanelTransfer.Capture(config, "page-1", 0);
+        var target = PanelTransfer.Capture(config, "page-1", 3);
+        config = store.Update(latest => PanelTransfer.MoveOrSwap(latest, source, target));
+        Assert(config.Slots[0] == null && SameFields(config.Slots[3], original), "internal move lost fields or source clearing");
+        source = PanelTransfer.Capture(config, "page-1", 3); target = PanelTransfer.Capture(config, "page-1", 1);
+        config = store.Update(latest => PanelTransfer.MoveOrSwap(latest, source, target));
+        Assert(config.Slots[3].Id == "other" && config.Slots[1].Id == "original", "occupied drop did not swap complete items");
+        source = PanelTransfer.Capture(config, "page-1", 1);
+        var unchanged = File.ReadAllBytes(path);
+        store.Update(latest => PanelTransfer.MoveOrSwap(latest, source, source));
+        Assert(unchanged.SequenceEqual(File.ReadAllBytes(path)), "same-position drag wrote configuration");
+        target = PanelTransfer.Capture(config, "page-2", 0);
+        config = store.Update(latest => PanelTransfer.Paste(latest, source, target, false));
+        var firstCopy = config.Pages[1].Slots[0];
+        Assert(firstCopy.Id != original.Id && SameFields(firstCopy, original), "copy did not create a new identity with all original fields");
+        target = PanelTransfer.Capture(config, "page-2", 1);
+        config = store.Update(latest => PanelTransfer.Paste(latest, source, target, false));
+        Assert(config.Pages[1].Slots[1].Id != firstCopy.Id && SameFields(config.Pages[1].Slots[1], original), "repeated copy paste reused an identity or lost fields");
+        config = store.Update(latest => { latest.Pages[0].Slots[1] = null; });
+        target = PanelTransfer.Capture(config, "page-2", 2);
+        config = store.Update(latest => PanelTransfer.Paste(latest, source, target, false));
+        Assert(SameFields(config.Pages[1].Slots[2], original), "copy snapshot was invalidated when its source was deleted");
+        source = PanelTransfer.Capture(config, "page-2", 0); target = PanelTransfer.Capture(config, "page-1", 2);
+        unchanged = File.ReadAllBytes(path);
+        bool saveRejected = false;
+        using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            try { store.Update(latest => PanelTransfer.Paste(latest, source, target, true)); }
+            catch (IOException) { saveRejected = true; }
+            catch (UnauthorizedAccessException) { saveRejected = true; }
+        }
+        Assert(saveRejected && unchanged.SequenceEqual(File.ReadAllBytes(path)), "failed cut/paste save lost or changed the source item");
+        config = store.Update(latest => PanelTransfer.Paste(latest, source, target, true));
+        Assert(config.Pages[1].Slots[0] == null && SameFields(config.Pages[0].Slots[2], original), "cross-page cut was not applied atomically");
+        source = PanelTransfer.Capture(config, "page-1", 2); target = PanelTransfer.Capture(config, "page-2", 0);
+        config = store.Update(latest => { latest.Pages[0].Slots[2].Description = "Concurrent edit"; });
+        unchanged = File.ReadAllBytes(path);
+        bool staleRejected = false;
+        try { store.Update(latest => PanelTransfer.Paste(latest, source, target, true)); }
+        catch (InvalidOperationException) { staleRejected = true; }
+        Assert(staleRejected && unchanged.SequenceEqual(File.ReadAllBytes(path)), "stale cut overwrote a changed source");
+        source = PanelTransfer.Capture(config, "page-1", 2); target = PanelTransfer.Capture(config, "page-2", 0);
+        config = store.Update(latest => { latest.Pages[1].Slots[0] = original.Clone(); });
+        unchanged = File.ReadAllBytes(path); staleRejected = false;
+        try { store.Update(latest => PanelTransfer.Paste(latest, source, target, true)); }
+        catch (InvalidOperationException) { staleRejected = true; }
+        Assert(staleRejected && unchanged.SequenceEqual(File.ReadAllBytes(path)), "paste overwrote a target changed after confirmation");
+        source = PanelTransfer.Capture(config, "page-1", 2);
+        unchanged = File.ReadAllBytes(path);
+        store.Update(latest => PanelTransfer.Paste(latest, source, source, true));
+        Assert(unchanged.SequenceEqual(File.ReadAllBytes(path)), "cut/paste onto itself wrote configuration");
+        var countBefore = store.Load().Pages.Count;
+        var executable = Assembly.GetExecutingAssembly().Location;
+        var arguments = "--update-worker \"" + path + "\" 20";
+        using (var first = Process.Start(new ProcessStartInfo(executable, arguments) { UseShellExecute = false, CreateNoWindow = true }))
+        using (var second = Process.Start(new ProcessStartInfo(executable, arguments) { UseShellExecute = false, CreateNoWindow = true }))
+        {
+            Assert(first.WaitForExit(15000) && second.WaitForExit(15000) && first.ExitCode == 0 && second.ExitCode == 0,
+                "cross-process transaction workers failed");
+        }
+        Assert(store.Load().Pages.Count == countBefore + 40, "cross-process read-modify-write lost a writer's page");
+    }
+
 }

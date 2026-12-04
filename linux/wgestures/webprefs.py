@@ -31,14 +31,25 @@ def ui_directory():
     raise RuntimeError("未找到共享设置界面，请重新安装 CrossGestures。")
 
 
+def activate_input_backend():
+    main = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py")
+    try:
+        result = subprocess.run([sys.executable, main, "--enable"], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("启用手势后端超时，请检查后台服务。")
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "手势后端未启动。")
+
+
 class SettingsWindow(Gtk.ApplicationWindow):
-    def __init__(self, application):
+    def __init__(self, application, service=None):
         Gtk.ApplicationWindow.__init__(self, application=application, title="CrossGestures 设置")
         set_window_icon(self)
         self.set_default_size(1050, 780)
         self.set_size_request(660, 540)
         self.set_position(Gtk.WindowPosition.CENTER)
-        self.service = SettingsService()
+        self.service = service or SettingsService(activate_backend=activate_input_backend)
         self.entry_uri = Gio.File.new_for_path(os.path.join(ui_directory(), "index.html")).get_uri()
         manager = WebKit2.UserContentManager()
         manager.connect("script-message-received::crossgestures", self._message)
@@ -96,30 +107,39 @@ class SettingsWindow(Gtk.ApplicationWindow):
             return self.service.snapshot()
         if method == "recognize":
             return self.service.recognize(params.get("points"))
-        if method in ("export", "importPreview"):
-            save = method == "export"
-            dialog = Gtk.FileChooserDialog(title="导出配置" if save else "导入配置", transient_for=self,
+        if method in ("export", "importPreview", "fullExport", "fullImportPreview"):
+            full = method in ("fullExport", "fullImportPreview")
+            save = method in ("export", "fullExport")
+            extension = "cgbak" if full else "cgestures"
+            titles = {"export": "导出配置", "importPreview": "导入配置",
+                      "fullExport": "导出完整配置", "fullImportPreview": "恢复完整备份"}
+            dialog = Gtk.FileChooserDialog(title=titles[method], transient_for=self,
                                            action=Gtk.FileChooserAction.SAVE if save else Gtk.FileChooserAction.OPEN)
             dialog.add_buttons("取消", Gtk.ResponseType.CANCEL, "保存" if save else "打开", Gtk.ResponseType.OK)
             file_filter = Gtk.FileFilter()
-            file_filter.set_name("CrossGestures 配置")
-            file_filter.add_pattern("*.cgestures")
-            if not save:
+            file_filter.set_name("CrossGestures Linux 完整备份" if full else "CrossGestures 配置")
+            file_filter.add_pattern("*." + extension)
+            if not save and not full:
                 file_filter.add_pattern("*.wg2")
             dialog.add_filter(file_filter)
             if save:
                 dialog.set_do_overwrite_confirmation(True)
-                dialog.set_current_name("CrossGestures.cgestures")
+                dialog.set_current_name("CrossGestures." + extension)
             path = dialog.get_filename() if dialog.run() == Gtk.ResponseType.OK else None
             dialog.destroy()
             if not path:
                 return None
             if not save:
-                if os.path.getsize(path) > 10 * 1024 * 1024:
-                    raise ValueError("配置文件不能超过 10 MB。")
-                with io.open(path, "r", encoding="utf-8-sig") as stream:
-                    return self.service.prepare_import(stream.read())
-            text = self.service.export(params.get("profileId", "global"))
+                limit = (50 if full else 10) * 1024 * 1024
+                with io.open(path, "rb") as stream:
+                    data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("文件不能超过 {0} MB。".format(limit // (1024 * 1024)))
+                text = data.decode("utf-8-sig")
+                return self.service.prepare_full_import(text) if full else self.service.prepare_import(text)
+            text = self.service.export_full() if full else self.service.export(params.get("profileId", "global"))
+            if full and len(text.encode("utf-8")) > 50 * 1024 * 1024:
+                raise ValueError("完整备份不能超过 50 MB。")
             descriptor, temporary = tempfile.mkstemp(prefix=".crossgestures-", dir=os.path.dirname(path))
             try:
                 with io.open(descriptor, "w", encoding="utf-8", closefd=True) as stream:
@@ -130,7 +150,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
-            return {"message": "已导出当前应用配置。"}
+            return {"message": "已导出常规设置、全部手势及快捷面板。" if full else "已导出当前应用配置。"}
         return self.service.mutate(method, params)
 
 

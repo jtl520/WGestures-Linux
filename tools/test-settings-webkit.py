@@ -30,7 +30,9 @@ from wgestures.webprefs import SettingsWindow, Gtk, GLib, WebKit2
 
 application = Gtk.Application(application_id="com.jtl520.CrossGestures.SettingsTest")
 application.register(None)
-window = SettingsWindow(application)
+# Keep the renderer test isolated from the desktop input daemon.
+from wgestures.settings_service import SettingsService
+window = SettingsWindow(application, service=SettingsService())
 window.show_all()
 exit_status = [1]
 stage = [0]
@@ -59,6 +61,17 @@ def snapshot(name, callback):
     window.web.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.NONE, None, completed, None)
 
 
+inventory = (Path(__file__).with_name("settings-ui-inventory.js")).read_text(encoding="utf-8")
+
+
+def start_checks():
+    def captured(value):
+        data = json.loads(value)
+        (output / "settings-inventory.json").write_text(json.dumps(data, ensure_ascii=False, indent=2))
+        evaluate(script, lambda _v: None)
+    evaluate("JSON.stringify(" + inventory + ")", captured)
+
+
 script = r"""
 (async () => {
  const wait = async (predicate, attempts=150) => { for(let i=0;i<attempts;i++){if(predicate()) return;await new Promise(r=>setTimeout(r,40));} throw new Error('UI timeout'); };
@@ -71,13 +84,15 @@ script = r"""
   document.querySelector('.toolbar .primary').click();
   let fields=document.querySelectorAll('#dialog-body input'); fields[0].value='界面验收';
   document.querySelectorAll('.direction-tools button')[6].click();
-  document.querySelectorAll('#dialog-body select')[1].value='NoopAction';
-  document.querySelectorAll('#dialog-body select')[1].dispatchEvent(new Event('change'));
+  const actionType=document.querySelector('#dialog-body select[aria-label="动作类型"]');
+  check(Array.from(actionType.options,o=>o.value).join(',') === 'ShortcutAction,CopyAction,PasteAction,WindowAction,CommandAction,LaunchAction,PauseAction,NoopAction','Shared gesture action choices differ');
+  actionType.value='CommandAction';actionType.dispatchEvent(new Event('change'));
+  document.querySelector('#dialog-body textarea').value='echo ui-test';
   document.querySelector('#dialog-form').requestSubmit();
   await wait(()=>document.querySelector('#modal').hidden);
   check(state.profiles[0].gestures.length===5,'Gesture was not saved');
   const saved=state.profiles[0].gestures.find(g=>g.name==='界面验收');
-  check(saved.action.type==='NoopAction','Wrong action persisted');
+  check(saved.action.type==='CommandAction' && saved.action.command==='echo ui-test','Shared command did not save using Linux command backend');
   // Attempting a duplicate must leave the native store untouched.
   let rejected=false;
   try {await rpc('gestureSave',{revision:state.revision,profileId:'global',name:'重复',button:'right',directions:['up'],action:{type:'NoopAction'}});}catch(e){rejected=true;}
@@ -85,12 +100,46 @@ script = r"""
   await mutate('gestureDelete',{profileId:'global',id:saved.id});
   document.querySelector('[data-page="profiles"]').click();
   document.querySelector('.toolbar .primary').click();
-  fields=document.querySelectorAll('#dialog-body input');fields[0].value='界面验收应用';fields[3].value='CrossGesturesTest';
+  fields=document.querySelectorAll('#dialog-body input');fields[0].value='界面验收应用';document.querySelector('textarea[aria-label=应用匹配]').value='CrossGesturesTest';
   document.querySelector('#dialog-form').requestSubmit();
   await wait(()=>document.querySelector('#modal').hidden);
   check(state.profiles.length===2,'Application was not saved');
+  check(state.profiles[1].matchers.length===4 && state.profiles[1].matchers.every(m=>m.value==='CrossGesturesTest'),'Unqualified identifier should match native identity types');
+  editProfile(state.profiles[1]);
+  const rules=document.querySelector('textarea[aria-label=应用匹配]');
+  check(rules.value==='CrossGesturesTest','Equivalent rules should display once');
+  rules.value='wmClass=Editor\ndesktopId=editor.desktop';
+  document.querySelector('#dialog-form').requestSubmit();
+  await wait(()=>document.querySelector('#modal').hidden);
+  check(state.profiles[1].matchers.length===2 && state.profiles[1].matchers[1].type==='desktopId','Typed identity rules lost');
+  editProfile(state.profiles[1]);
+  document.querySelector('#dialog-body input').value='新应用名';
+  document.querySelector('#dialog-form').requestSubmit();
+  await wait(()=>document.querySelector('#modal').hidden);
+  check(state.profiles[1].matchers[0].type==='wmClass' && state.profiles[1].matchers[1].value==='editor.desktop','Existing rules changed on rename');
   await mutate('profileDelete',{id:state.profiles[1].id});
+  document.querySelector('[data-page="backup"]').click();
+  check([...document.querySelectorAll('.section-title')].some(h=>h.textContent==='完整备份'),'Full backup section missing');
   document.querySelector('[data-page="general"]').click();
+  const generalKeys=()=>Array.from(document.querySelectorAll('.setting-row[data-setting]'),row=>row.dataset.setting);
+  check(!generalKeys().includes('enabled') && !generalKeys().includes('segment-threshold'),'Platform-only general control is visible');
+  const trail=()=>document.querySelector('[data-setting="show-path"] input');
+  check(trail().checked,'Trail should be visible by default');
+  trail().click();await wait(()=>!busy);
+  check((await rpc('snapshot')).settings['show-path']===false && state.settings['show-command-name']===true,'Hiding trail should preserve the name label');
+  trail().click();await wait(()=>!busy);
+  await mutate('setting',{key:'enabled',value:false});
+  const paused=document.querySelector('[data-setting="paused"] input');
+  check(paused.checked,'Legacy disabled state should appear paused');
+  paused.click();await wait(()=>!busy);
+  check(state.settings.enabled && !state.settings.paused,'Resuming a legacy disabled profile did not enable gestures');
+  const ctrlPanel=()=>document.querySelector('input[aria-label="单击 Ctrl 切换面板"]');
+  check(ctrlPanel() && ctrlPanel().checked,'Ctrl panel entry should default to enabled');
+  for(const value of [false,true]) {
+    ctrlPanel().checked=value;ctrlPanel().dispatchEvent(new Event('change'));
+    await wait(()=>!busy);
+    check((await rpc('snapshot')).settings['ctrl-panel-enabled']===value,'Ctrl panel entry was not saved');
+  }
   const expansion=document.querySelector('select[aria-label="默认状态"]');
   check(expansion && expansion.options.length===2,'Panel default state picker missing');
   check(expansion.value==='false','Panel should default to collapsed');
@@ -156,7 +205,7 @@ def poll():
         status = json.loads(value)
         if status.get("ready") and stage[0] == 0:
             stage[0] = 1
-            snapshot("ubuntu-general.png", lambda: evaluate(script, lambda _v: None))
+            snapshot("ubuntu-general.png", start_checks)
         elif status.get("done") and stage[0] == 1:
             stage[0] = 2
             (output / "webkit-result.json").write_text(json.dumps(status, ensure_ascii=False, indent=2))

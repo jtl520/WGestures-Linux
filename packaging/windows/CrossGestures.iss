@@ -37,6 +37,7 @@
 AppId={{1B31E2EC-F8C5-447E-81DD-AEB121781308}
 AppName=CrossGestures
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
 AppPublisher=YingDev contributors
 AppPublisherURL=https://github.com/jtl520/WGestures-Linux
 AppSupportURL=https://github.com/jtl520/WGestures-Linux/issues

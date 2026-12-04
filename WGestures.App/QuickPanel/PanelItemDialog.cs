@@ -14,21 +14,26 @@ namespace WGestures.App.QuickPanel
         private readonly TextBox _arguments = new TextBox();
         private readonly TextBox _workingDirectory = new TextBox();
         private readonly TextBox _browser = new TextBox();
+        private readonly TextBox _commandFile = new TextBox();
         private readonly Button _browseTarget = new Button();
         private readonly Button _browseWorkingDirectory = new Button();
         private readonly Button _browseBrowser = new Button();
+        private readonly Button _browseCommandFile = new Button();
         private readonly CheckBox _runAsAdministrator = new CheckBox();
         private readonly CheckBox _activateIfRunning = new CheckBox();
+        private readonly CheckBox _keepTerminalOpen = new CheckBox();
         private readonly TableLayoutPanel _fields = new TableLayoutPanel();
         private readonly ToolTip _fieldToolTip = new ToolTip();
         private readonly PanelItem _original;
         private readonly bool _autoOpenApplicationPicker;
 
         private const int TargetRow = 3;
-        private const int ArgumentsRow = 4;
-        private const int WorkingDirectoryRow = 5;
-        private const int BrowserRow = 6;
-        private const int OptionsRow = 7;
+        private const int CommandFileRow = 4;
+        private const int ArgumentsRow = 5;
+        private const int WorkingDirectoryRow = 6;
+        private const int BrowserRow = 7;
+        private const int OptionsRow = 8;
+        private const int CommandOptionsRow = 9;
 
         public PanelItem ResultItem { get; private set; }
         public bool DeleteRequested { get; private set; }
@@ -113,12 +118,13 @@ namespace WGestures.App.QuickPanel
             _fields.Dock = DockStyle.Fill;
             _fields.AutoScroll = true;
             _fields.ColumnCount = 3;
-            _fields.RowCount = 8;
+            _fields.RowCount = 10;
             // 列宽按当前字体实测：固定像素在大字体/高 DPI 下不够宽，
             // AutoSize 列又会和百分比列互相挤爆。
             _browseTarget.Text = "选择…";
             _browseWorkingDirectory.Text = "选择…";
             _browseBrowser.Text = "选择…";
+            _browseCommandFile.Text = "选择…";
             var labelWidth = TextRenderer.MeasureText(
                 "启动参数（不含程序名）", Font).Width
                 + Scale(12, scale);
@@ -140,6 +146,7 @@ namespace WGestures.App.QuickPanel
                 new TypeChoice(PanelItemTypes.File, "打开文件"),
                 new TypeChoice(PanelItemTypes.Folder, "打开文件夹"),
                 new TypeChoice(PanelItemTypes.Url, "打开网址"),
+                new TypeChoice(PanelItemTypes.Command, "运行命令"),
             });
             _type.SelectedIndexChanged += delegate { SyncType(); };
             AddRow(0, "动作类型", _type, null);
@@ -148,6 +155,12 @@ namespace WGestures.App.QuickPanel
 
             _browseTarget.Click += BrowseTarget;
             AddRow(TargetRow, "路径或网址", _target, _browseTarget);
+            _browseCommandFile.Click += delegate
+            {
+                using (var dialog = new OpenFileDialog { Title = "选择命令要使用的文件" })
+                    if (dialog.ShowDialog(this) == DialogResult.OK) _commandFile.Text = dialog.FileName;
+            };
+            AddRow(CommandFileRow, "文件（可选）", _commandFile, _browseCommandFile);
             AddRow(ArgumentsRow, "参数（可选）", _arguments, null);
 
             _browseWorkingDirectory.Click += delegate { BrowseFolderInto(_workingDirectory); };
@@ -176,6 +189,14 @@ namespace WGestures.App.QuickPanel
             options.Controls.Add(_runAsAdministrator, 0, 0);
             options.Controls.Add(_activateIfRunning, 0, 1);
             AddRow(OptionsRow, "选项", options, null);
+            _keepTerminalOpen.Text = "执行后保留终端";
+            _keepTerminalOpen.AutoSize = true;
+            _keepTerminalOpen.Checked = true;
+            var commandOptions = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            commandOptions.Controls.Add(_keepTerminalOpen);
+            commandOptions.Controls.Add(new Label { AutoSize = true, Text = "用 {file} 指定文件位置；未填写时自动追加。" });
+            AddRow(CommandOptionsRow, "", commandOptions, null);
+            _fieldToolTip.SetToolTip(_commandFile, "文件路径会自动引用；命令中可用独立的 {file} 指定位置。");
 
             _fieldToolTip.SetToolTip(_arguments,
                 "传给程序的额外内容，例如 --project \"C:\\My Project\"；不要重复填写程序路径。");
@@ -230,6 +251,8 @@ namespace WGestures.App.QuickPanel
                 _arguments.Text = item.Arguments ?? string.Empty;
                 _workingDirectory.Text = item.WorkingDirectory ?? string.Empty;
                 _browser.Text = item.Browser ?? string.Empty;
+                _commandFile.Text = item.CommandFile ?? string.Empty;
+                _keepTerminalOpen.Checked = item.KeepTerminalOpen;
                 _runAsAdministrator.Checked = item.RunAsAdministrator;
                 _activateIfRunning.Checked = item.ActivateIfRunning;
             }
@@ -277,17 +300,25 @@ namespace WGestures.App.QuickPanel
         {
             var application = SelectedType == PanelItemTypes.Application;
             var url = SelectedType == PanelItemTypes.Url;
+            var command = SelectedType == PanelItemTypes.Command;
             SetRowVisible(ArgumentsRow, application);
-            SetRowVisible(WorkingDirectoryRow, application);
+            SetRowVisible(WorkingDirectoryRow, application || command);
             SetRowVisible(OptionsRow, application);
             SetRowVisible(BrowserRow, url);
-            _browseTarget.Enabled = !url;
+            SetRowVisible(CommandFileRow, command);
+            SetRowVisible(CommandOptionsRow, command);
+            _browseTarget.Enabled = !url && !command;
+            _browseTarget.Visible = !command;
+            _fields.SetColumnSpan(_target, command ? 2 : 1);
+            _target.Multiline = command;
+            _target.ScrollBars = command ? ScrollBars.Vertical : ScrollBars.None;
+            _target.Height = command ? Scale(72, DeviceDpi / 96F) : _target.PreferredSize.Height;
             _fields.GetControlFromPosition(0, TargetRow).Text = application
-                ? "程序或启动目标" : url ? "网址"
+                ? "程序或启动目标" : command ? "命令（PowerShell）" : url ? "网址"
                 : SelectedType == PanelItemTypes.Folder ? "文件夹路径" : "文件路径";
             _fields.GetControlFromPosition(0, ArgumentsRow).Text = "启动参数（不含程序名）";
             _fields.GetControlFromPosition(0, WorkingDirectoryRow).Text = "工作目录（启动位置）";
-            _fieldToolTip.SetToolTip(_target, application
+            _fieldToolTip.SetToolTip(_target, command ? "完整的 PowerShell 命令。选择文件后，可用独立的 {file} 指定文件位置。" : application
                 ? "可执行文件或快捷方式的路径。"
                 : url ? "完整网址，例如 https://example.com。"
                 : "要打开的文件或文件夹路径。");
@@ -369,19 +400,27 @@ namespace WGestures.App.QuickPanel
                 Label = _label.Text.Trim(),
                 Description = EmptyToNull(_description.Text),
                 Type = SelectedType,
-                Target = _target.Text.Trim(),
+                Target = SelectedType == PanelItemTypes.Command ? _target.Text : _target.Text.Trim(),
                 Arguments = SelectedType == PanelItemTypes.Application ? EmptyToNull(_arguments.Text) : null,
-                WorkingDirectory = SelectedType == PanelItemTypes.Application
-                    ? EmptyToNull(_workingDirectory.Text) : null,
+                WorkingDirectory = SelectedType == PanelItemTypes.Command ? ExactOrNull(_workingDirectory.Text)
+                    : SelectedType == PanelItemTypes.Application ? EmptyToNull(_workingDirectory.Text) : null,
                 RunAsAdministrator = SelectedType == PanelItemTypes.Application && _runAsAdministrator.Checked,
                 ActivateIfRunning = SelectedType == PanelItemTypes.Application && _activateIfRunning.Checked,
                 Browser = SelectedType == PanelItemTypes.Url ? EmptyToNull(_browser.Text) : null,
+                CommandFile = SelectedType == PanelItemTypes.Command ? ExactOrNull(_commandFile.Text) : null,
+                KeepTerminalOpen = SelectedType != PanelItemTypes.Command || _keepTerminalOpen.Checked,
             };
             string reason;
             if (!PanelConfig.TryValidate(candidate, out reason))
             {
                 Warn(reason);
                 return;
+            }
+            if (candidate.Type == PanelItemTypes.Command)
+            {
+                string expanded;
+                if (!PanelCommand.TryExpand(candidate.Target, candidate.CommandFile, out expanded, out reason))
+                { Warn(reason); return; }
             }
             if ((candidate.Type == PanelItemTypes.Application || candidate.Type == PanelItemTypes.File) &&
                 !File.Exists(candidate.Target))
@@ -392,6 +431,11 @@ namespace WGestures.App.QuickPanel
             if (candidate.Type == PanelItemTypes.Folder && !Directory.Exists(candidate.Target))
             {
                 Warn("文件夹不存在。");
+                return;
+            }
+            if (candidate.Type == PanelItemTypes.Command && !string.IsNullOrEmpty(candidate.CommandFile) && !File.Exists(candidate.CommandFile))
+            {
+                Warn("命令文件不存在。");
                 return;
             }
             if (!string.IsNullOrEmpty(candidate.WorkingDirectory) && !Directory.Exists(candidate.WorkingDirectory))
@@ -421,6 +465,8 @@ namespace WGestures.App.QuickPanel
             var result = (value ?? string.Empty).Trim();
             return result.Length == 0 ? null : result;
         }
+
+        private static string ExactOrNull(string value) { return value.Length == 0 ? null : value; }
 
         private sealed class TypeChoice
         {

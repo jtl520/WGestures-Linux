@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Diagnostics;
+using System.Threading;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -14,8 +16,9 @@ namespace WGestures.App.QuickPanel
         public const string File = "file";
         public const string Folder = "folder";
         public const string Url = "url";
+        public const string Command = "command";
 
-        public static readonly string[] All = { Application, File, Folder, Url };
+        public static readonly string[] All = { Application, File, Folder, Url, Command };
     }
 
     internal sealed class PanelItem
@@ -50,6 +53,15 @@ namespace WGestures.App.QuickPanel
         [JsonProperty("browser", NullValueHandling = NullValueHandling.Ignore)]
         public string Browser { get; set; }
 
+        [JsonProperty("commandFile", NullValueHandling = NullValueHandling.Ignore)]
+        public string CommandFile { get; set; }
+
+        [JsonProperty("keepTerminalOpen")]
+        [JsonConverter(typeof(PanelKeepTerminalOpenConverter))]
+        public bool KeepTerminalOpen { get; set; } = true;
+
+        public bool ShouldSerializeKeepTerminalOpen() { return Type == PanelItemTypes.Command; }
+
         public PanelItem Clone()
         {
             return new PanelItem
@@ -59,7 +71,67 @@ namespace WGestures.App.QuickPanel
                 WorkingDirectory = WorkingDirectory,
                 RunAsAdministrator = RunAsAdministrator,
                 ActivateIfRunning = ActivateIfRunning, Browser = Browser,
+                CommandFile = CommandFile, KeepTerminalOpen = KeepTerminalOpen,
             };
+        }
+    }
+
+    internal sealed class PanelSlotSnapshot
+    {
+        internal readonly string PageId;
+        internal readonly int Index;
+        internal readonly PanelItem Item;
+        internal PanelSlotSnapshot(string pageId, int index, PanelItem item)
+        { PageId = pageId; Index = index; Item = item == null ? null : item.Clone(); }
+        internal bool SameLocation(PanelSlotSnapshot other)
+        { return other != null && PageId == other.PageId && Index == other.Index; }
+    }
+
+    internal static class PanelTransfer
+    {
+        internal static PanelPage Page(PanelConfig config, string pageId)
+        {
+            var page = config.Pages.FirstOrDefault(p => p.Id == pageId);
+            if (page == null) throw new InvalidOperationException("页面已被删除，请重新打开面板。");
+            return page;
+        }
+        internal static PanelSlotSnapshot Capture(PanelConfig config, string pageId, int index)
+        {
+            if (index < 0 || index >= PanelConfig.SlotCount) throw new ArgumentOutOfRangeException("index");
+            return new PanelSlotSnapshot(pageId, index, Page(config, pageId).Slots[index]);
+        }
+        internal static void Check(PanelConfig config, PanelSlotSnapshot expected)
+        {
+            var actual = Capture(config, expected.PageId, expected.Index);
+            if (JsonConvert.SerializeObject(actual.Item) != JsonConvert.SerializeObject(expected.Item))
+                throw new InvalidOperationException("快捷项已被修改，请重新选择后操作。");
+        }
+        internal static bool MoveOrSwap(PanelConfig config, PanelSlotSnapshot source, PanelSlotSnapshot target)
+        {
+            if (source.SameLocation(target)) return false;
+            if (source.PageId != target.PageId || source.Item == null)
+                throw new InvalidOperationException("拖动仅支持当前页内的快捷项。");
+            Check(config, source); Check(config, target);
+            var slots = Page(config, source.PageId).Slots;
+            var item = slots[source.Index]; slots[source.Index] = slots[target.Index]; slots[target.Index] = item;
+            config.ActivePageId = target.PageId;
+            return true;
+        }
+        internal static bool Paste(PanelConfig config, PanelSlotSnapshot source, PanelSlotSnapshot target, bool cut)
+        {
+            if (source == null || source.Item == null) return false;
+            if (cut && source.SameLocation(target)) return false;
+            Check(config, target);
+            if (cut) Check(config, source);
+            var result = source.Item.Clone();
+            var targetPage = Page(config, target.PageId);
+            // A copy is a new item. Moving across pages also avoids any local ID collision.
+            if (!cut || targetPage.Slots.Where((item, index) => index != target.Index && !(cut && source.PageId == target.PageId && index == source.Index) && item != null)
+                .Any(item => item.Id == result.Id)) result.Id = Guid.NewGuid().ToString("N");
+            if (cut) Page(config, source.PageId).Slots[source.Index] = null;
+            targetPage.Slots[target.Index] = result;
+            config.ActivePageId = target.PageId;
+            return true;
         }
     }
 
@@ -134,11 +206,11 @@ namespace WGestures.App.QuickPanel
                         normalized.Id = UniqueId("slot-" + (index + 1), reservedItems);
                     seenItems.Add(normalized.Id);
                     normalized.Type = normalized.Type.Trim();
-                    normalized.Target = normalized.Target.Trim();
+                    if (normalized.Type != PanelItemTypes.Command) normalized.Target = normalized.Target.Trim();
                     normalized.Label = (normalized.Label ?? string.Empty).Trim();
                     normalized.Description = TrimOrNull(normalized.Description);
                     normalized.Arguments = TrimOrNull(normalized.Arguments);
-                    normalized.WorkingDirectory = TrimOrNull(normalized.WorkingDirectory);
+                    if (normalized.Type != PanelItemTypes.Command) normalized.WorkingDirectory = TrimOrNull(normalized.WorkingDirectory);
                     normalized.Browser = TrimOrNull(normalized.Browser);
                     if (normalized.Label.Length == 0) normalized.Label = DefaultLabel(normalized.Type, normalized.Target);
                     normalizedPage.Slots[index] = normalized;
@@ -170,7 +242,15 @@ namespace WGestures.App.QuickPanel
                 reason = "目标为空";
                 return false;
             }
-            if (item.Type == PanelItemTypes.Application || item.Type == PanelItemTypes.File)
+            if (item.Type == PanelItemTypes.Command)
+            {
+                if (target.IndexOf('\0') >= 0)
+                { reason = "命令不能包含空字符"; return false; }
+                var commandFile = item.CommandFile ?? string.Empty;
+                if (commandFile.IndexOf('\0') >= 0 || (commandFile.Length > 0 && !PanelCommand.IsAbsolutePath(commandFile)))
+                { reason = "命令文件必须是绝对路径"; return false; }
+            }
+            else if (item.Type == PanelItemTypes.Application || item.Type == PanelItemTypes.File)
             {
                 if (!Path.IsPathRooted(target))
                 {
@@ -207,8 +287,10 @@ namespace WGestures.App.QuickPanel
                     return false;
                 }
             }
-            var workingDirectory = (item.WorkingDirectory ?? string.Empty).Trim();
-            if (workingDirectory.Length > 0 && !Path.IsPathRooted(workingDirectory))
+            var workingDirectory = item.WorkingDirectory ?? string.Empty;
+            if (item.Type != PanelItemTypes.Command) workingDirectory = workingDirectory.Trim();
+            if (workingDirectory.IndexOf('\0') >= 0 || (workingDirectory.Length > 0 &&
+                !(item.Type == PanelItemTypes.Command ? PanelCommand.IsAbsolutePath(workingDirectory) : Path.IsPathRooted(workingDirectory))))
             {
                 reason = "工作目录必须是绝对路径";
                 return false;
@@ -224,6 +306,7 @@ namespace WGestures.App.QuickPanel
 
         public static string DefaultLabel(string type, string target)
         {
+            if (type == PanelItemTypes.Command) return "运行命令";
             if (type == PanelItemTypes.Url)
             {
                 Uri uri;
@@ -236,6 +319,161 @@ namespace WGestures.App.QuickPanel
         }
     }
 
+    internal sealed class PanelKeepTerminalOpenConverter : JsonConverter
+    {
+        public override bool CanConvert(Type type) { return type == typeof(bool); }
+        public override object ReadJson(JsonReader reader, Type type, object existing, JsonSerializer serializer)
+        {
+            if (reader.TokenType == JsonToken.Boolean) return (bool)reader.Value;
+            reader.Skip(); return true;
+        }
+        public override void WriteJson(JsonWriter writer, object value, JsonSerializer serializer)
+        { writer.WriteValue((bool)value); }
+    }
+
+    internal static class PanelCommand
+    {
+        private const string Placeholder = "{file}";
+        private static char QuoteKind(char value)
+        {
+            if (value == '\'' || (value >= '\u2018' && value <= '\u201b')) return '\'';
+            if (value == '"' || (value >= '\u201c' && value <= '\u201e')) return '"';
+            return '\0';
+        }
+        internal static string QuoteFile(string value)
+        {
+            var result = new StringBuilder("'");
+            foreach (char c in value)
+            {
+                result.Append(c);
+                // PowerShell recognizes curly/low/reversed single quotes too.
+                // Double the original character; never alter the filename.
+                if (QuoteKind(c) == '\'') result.Append(c);
+            }
+            return result.Append('\'').ToString();
+        }
+        internal static bool IsAbsolutePath(string value)
+        {
+            if (value.Length >= 3 && ((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z')) &&
+                value[1] == ':' && (value[2] == '\\' || value[2] == '/')) return true;
+            if (!value.StartsWith("\\\\", StringComparison.Ordinal)) return false;
+            var parts = value.Substring(2).Split(new[] { '\\', '/' }, StringSplitOptions.None);
+            return parts.Length >= 2 && parts[0].Length > 0 && parts[1].Length > 0;
+        }
+
+        private static bool Boundary(char value)
+        { return char.IsWhiteSpace(value) || ";|&<>()".IndexOf(value) >= 0; }
+
+        // Only a whole argument token is substituted. User-written PowerShell
+        // remains shell syntax; the selected file is always one literal value.
+        internal static bool TryExpand(string template, string file, out string command, out string reason)
+        {
+            command = template; reason = string.Empty;
+            if (string.IsNullOrEmpty(file))
+            {
+                if (template.IndexOf(Placeholder, StringComparison.Ordinal) >= 0)
+                { reason = "请先选择文件"; return false; }
+                return true;
+            }
+            var result = new StringBuilder();
+            char quote = '\0'; bool lineComment = false; int blockComment = 0; bool replaced = false, trailingEscape = false;
+            for (int i = 0; i < template.Length; i++)
+            {
+                bool marker = i + Placeholder.Length <= template.Length &&
+                    string.CompareOrdinal(template, i, Placeholder, 0, Placeholder.Length) == 0;
+                if (marker)
+                {
+                    if (quote != '\0' || lineComment || blockComment > 0 ||
+                        (i > 0 && !Boundary(template[i - 1])) ||
+                        (i + Placeholder.Length < template.Length && !Boundary(template[i + Placeholder.Length])))
+                    { reason = "请把 {file} 单独作为一个参数填写，不要嵌入文字或引号内。"; return false; }
+                    result.Append(QuoteFile(file)); i += Placeholder.Length - 1; replaced = true; continue;
+                }
+                char c = template[i];
+                if (lineComment)
+                { result.Append(c); if (c == '\n' || c == '\r') lineComment = false; continue; }
+                if (blockComment > 0)
+                {
+                    if (c == '<' && i + 1 < template.Length && template[i + 1] == '#')
+                    { blockComment++; result.Append("<#"); i++; }
+                    else if (c == '#' && i + 1 < template.Length && template[i + 1] == '>')
+                    { blockComment--; result.Append("#>"); i++; }
+                    else result.Append(c);
+                    continue;
+                }
+                if (quote != '\0')
+                {
+                    result.Append(c);
+                    if (quote == '"' && c == '`' && i + 1 < template.Length)
+                    {
+                        if (template[i + 1] == '{' && template.Substring(i + 1).StartsWith(Placeholder, StringComparison.Ordinal))
+                        { reason = "请把 {file} 单独作为一个参数填写，不要转义占位符。"; return false; }
+                        result.Append(template[++i]);
+                    }
+                    else if (QuoteKind(c) == quote)
+                    {
+                        if (quote == '\'' && i + 1 < template.Length && QuoteKind(template[i + 1]) == '\'') result.Append(template[++i]);
+                        else quote = '\0';
+                    }
+                    continue;
+                }
+                if (c == '<' && i + 1 < template.Length && template[i + 1] == '#')
+                { blockComment++; result.Append("<#"); i++; continue; }
+                if (c == '#') { lineComment = true; result.Append(c); continue; }
+                if (c == '`' && i + 1 < template.Length)
+                {
+                    if (template.Substring(i + 1).StartsWith(Placeholder, StringComparison.Ordinal))
+                    { reason = "请把 {file} 单独作为一个参数填写，不要转义占位符。"; return false; }
+                    result.Append(c).Append(template[++i]); continue;
+                }
+                if (c == '`') trailingEscape = true;
+                if (QuoteKind(c) != '\0')
+                {
+                    int end = i + Placeholder.Length + 1;
+                    bool quotedMarker = end < template.Length && QuoteKind(template[end]) == QuoteKind(c) &&
+                        string.CompareOrdinal(template, i + 1, Placeholder, 0, Placeholder.Length) == 0;
+                    if (quotedMarker && (i == 0 || Boundary(template[i - 1])) &&
+                        (end + 1 == template.Length || Boundary(template[end + 1])))
+                    { result.Append(QuoteFile(file)); i = end; replaced = true; continue; }
+                    quote = QuoteKind(c);
+                }
+                result.Append(c);
+            }
+            command = result.ToString();
+            if (!replaced)
+            {
+                if (quote != '\0' || lineComment || blockComment > 0 || trailingEscape)
+                { reason = "无法在命令末尾追加文件，请用独立的 {file} 指定文件位置。"; return false; }
+                command += " " + QuoteFile(file);
+            }
+            return true;
+        }
+
+        internal static ProcessStartInfo CreateStartInfo(PanelItem item)
+        {
+            string reason = string.Empty;
+            if (item.Type != PanelItemTypes.Command || !PanelConfig.TryValidate(item, out reason))
+                throw new InvalidDataException(item.Type == PanelItemTypes.Command ? reason : "不是运行命令动作。");
+            var file = item.CommandFile ?? string.Empty;
+            if (file.Length > 0 && !File.Exists(file)) throw new FileNotFoundException("命令文件不存在", file);
+            string command;
+            if (!TryExpand(item.Target, file, out command, out reason)) throw new InvalidDataException(reason);
+            var directory = item.WorkingDirectory ?? string.Empty;
+            if (directory.Length == 0) directory = file.Length > 0 ? Path.GetDirectoryName(file)
+                : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!Directory.Exists(directory)) throw new DirectoryNotFoundException("工作目录不存在：" + directory);
+            var shell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
+                "WindowsPowerShell", "v1.0", "powershell.exe");
+            if (!File.Exists(shell)) throw new FileNotFoundException("找不到 Windows PowerShell", shell);
+            return new ProcessStartInfo(shell)
+            {
+                UseShellExecute = false, CreateNoWindow = false, WorkingDirectory = directory,
+                Arguments = "-NoLogo -NoProfile " + (item.KeepTerminalOpen ? "-NoExit " : string.Empty) +
+                    "-EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(command)),
+            };
+        }
+    }
+
     internal sealed class PanelStore
     {
         public string Path { get; private set; }
@@ -245,14 +483,52 @@ namespace WGestures.App.QuickPanel
             Path = path ?? AppSettings.PanelConfigFilePath;
         }
 
+        private FileStream AcquireLock()
+        {
+            var directory = System.IO.Path.GetDirectoryName(Path);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            var wait = Stopwatch.StartNew();
+            while (true)
+            {
+                try { return new FileStream(Path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+                catch (IOException)
+                {
+                    if (wait.ElapsedMilliseconds >= 3000) throw new IOException("面板配置正在被其他进程修改，请稍后重试。");
+                    Thread.Sleep(20);
+                }
+            }
+        }
+
+        public PanelConfig Update(Func<PanelConfig, bool> update)
+        {
+            if (update == null) throw new ArgumentNullException("update");
+            using (AcquireLock())
+            {
+                var latest = LoadCore(null);
+                if (update(latest)) SaveCore(latest, true, null);
+                return latest;
+            }
+        }
+
+        public PanelConfig Update(Action<PanelConfig> update)
+        {
+            if (update == null) throw new ArgumentNullException("update");
+            return Update(config => { update(config); return true; });
+        }
+
         public PanelConfig Load(IList<string> warnings = null)
+        {
+            using (AcquireLock()) return LoadCore(warnings);
+        }
+
+        private PanelConfig LoadCore(IList<string> warnings)
         {
             var directory = System.IO.Path.GetDirectoryName(Path);
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
             if (!File.Exists(Path))
             {
                 var empty = PanelConfig.Empty();
-                Save(empty, false);
+                SaveCore(empty, false, null);
                 return empty;
             }
             // A read/access failure is not corrupt content and must not trigger recovery.
@@ -298,7 +574,62 @@ namespace WGestures.App.QuickPanel
 
         public void Save(PanelConfig config, bool createBackup = true)
         {
-            SaveCore(config, createBackup, null);
+            using (AcquireLock()) SaveCore(config, createBackup, null);
+        }
+
+        internal byte[] ReadForFullBackup()
+        {
+            using (AcquireLock())
+            {
+                var source = File.Exists(Path) ? Path : Path + ".bak";
+                if (!File.Exists(source))
+                    return Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(PanelConfig.Empty()));
+                var bytes = File.ReadAllBytes(source);
+                ParseBackup(bytes);
+                return bytes;
+            }
+        }
+
+        internal static PanelConfig ParseBackup(byte[] bytes)
+        {
+            var warnings = new List<string>();
+            var panel = ReadAndNormalize(bytes, warnings);
+            if (warnings.Count != 0) throw new InvalidDataException(String.Join(Environment.NewLine, warnings));
+            return panel;
+        }
+
+        internal void RestoreWith(PanelConfig panel, Action restoreSettings)
+        {
+            using (AcquireLock())
+            {
+                var previous = File.Exists(Path) ? File.ReadAllBytes(Path) : null;
+                var backup = File.Exists(Path + ".bak") ? File.ReadAllBytes(Path + ".bak") : null;
+                try
+                {
+                    SaveCore(panel, true, null);
+                    restoreSettings();
+                }
+                catch
+                {
+                    RestoreFile(Path, previous);
+                    RestoreFile(Path + ".bak", backup);
+                    throw;
+                }
+            }
+        }
+
+        internal static void RestoreFile(string path, byte[] previous)
+        {
+            if (previous == null) { File.Delete(path); return; }
+            if (File.Exists(path) && File.ReadAllBytes(path).SequenceEqual(previous)) return;
+            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllBytes(temporary, previous);
+                if (File.Exists(path)) File.Replace(temporary, path, null);
+                else File.Move(temporary, path);
+            }
+            finally { File.Delete(temporary); }
         }
 
         private void SaveCore(PanelConfig config, bool createBackup, byte[] alreadyPreserved)

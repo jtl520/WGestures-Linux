@@ -456,6 +456,19 @@ namespace WGestures.App.Gui.Windows
             MigrateService.ExportTo(filePath);
         }
 
+        public string CtrlPanelNotice { get { return _pathTracker.CtrlPanelNotice; } }
+
+        public bool CtrlPanelEnabled
+        {
+            get { return _pathTracker.CtrlPanelEnabled; }
+            set
+            {
+                _pathTracker.CtrlPanelEnabled = value;
+                _config.Set(ConfigKeys.CtrlPanelEnabled, value);
+                OnPropertyChanged("CtrlPanelEnabled");
+            }
+        }
+
         public bool MiddlePanelEnabled
         {
             get { return _pathTracker.MiddlePanelEnabled; }
@@ -504,6 +517,7 @@ namespace WGestures.App.Gui.Windows
                 else AutoStarter.Unregister(Constants.AutoStartIdentifier);
             }
             MiddlePanelEnabled = _config.Get(ConfigKeys.MiddlePanelEnabled, MiddlePanelEnabled);
+            CtrlPanelEnabled = _config.Get(ConfigKeys.CtrlPanelEnabled, true);
             PathTrackerTriggerButton = (GestureTriggerButton)_config.Get(ConfigKeys.PathTrackerTriggerButton, (int)PathTrackerTriggerButton);
             PathTrackerEnableWinKeyGesturing = _config.Get(ConfigKeys.EnableWindowsKeyGesturing, PathTrackerEnableWinKeyGesturing);
             GestureVieXBtnMainColor = Color.FromArgb(_config.Get(ConfigKeys.GestureViewXBtnPathColor, GestureVieXBtnMainColor.ToArgb()));
@@ -621,6 +635,13 @@ namespace WGestures.App.Gui.Windows
 
 
         public event Action PanelAppearanceChanged;
+        public event Action PanelLayoutRestored;
+
+        internal void NotifyPanelLayoutRestored()
+        {
+            var handler = PanelLayoutRestored;
+            if (handler != null) handler();
+        }
         internal void NotifyPanelAppearanceChanged()
         {
             var handler = PanelAppearanceChanged;

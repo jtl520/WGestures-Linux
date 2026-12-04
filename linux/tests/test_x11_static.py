@@ -71,11 +71,12 @@ class X11StaticTests(unittest.TestCase):
         calls = []
 
         class FakeSettings(object):
-            @staticmethod
-            def get(key):
+            show_path = True
+
+            def get(self, key):
                 return {
                     "path-color": "#27ae60", "path-width": 4,
-                    "show-command-name": True,
+                    "show-command-name": True, "show-path": self.show_path,
                 }[key]
 
         class FakeColor(object):
@@ -114,9 +115,14 @@ class X11StaticTests(unittest.TestCase):
                 mock.patch("wgestures.x11_overlay.PangoCairo.create_layout",
                            return_value=layout), \
                 mock.patch("wgestures.x11_overlay.PangoCairo.show_layout") as show:
-            overlay._draw(None, context)
-        self.assertIn(("text", "智能复制", -1), calls)
-        show.assert_called_once_with(context, layout)
+            for visible in (True, False):
+                overlay.settings.show_path = visible
+                calls.clear()
+                show.reset_mock()
+                overlay._draw(None, context)
+                self.assertEqual(("stroke", ()) in calls, visible)
+                self.assertIn(("text", "智能复制", -1), calls)
+                show.assert_called_once_with(context, layout)
 
     def test_compact_controls_keep_their_theme_natural_width(self):
         alignments = []

@@ -15,6 +15,8 @@ function check(value, message) {
 
 export async function run() {
     await Scripting.sleep(1000);
+    Main.overview.hide();
+    await Scripting.sleep(250);
     const record = Main.extensionManager.lookup('wgestures@yingdev.com');
     check(record?.state === 1, 'Extension is not enabled');
     const extension = record.stateObj;

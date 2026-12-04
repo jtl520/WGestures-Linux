@@ -62,7 +62,7 @@ try {
             write(store.path + '.bak', JSON.stringify(defaults()));
             throws(() => store.load());
             assert(read(store.path) === newer, 'newer configuration was overwritten');
-            assert(children(store.directory).length === 2, 'unexpected recovery file for an unknown version');
+            assert(children(store.directory).filter(child => !child.name.endsWith('.lock')).length === 2, 'unexpected recovery file for an unknown version');
         });
         test(`${label}: invalid content is preserved before backup recovery`, () => {
             const store = fixture(label, Store);
@@ -87,7 +87,7 @@ try {
             const store = fixture(label, Store);
             GLib.mkdir_with_parents(store.path, 0o700);
             throws(() => store.load());
-            assert(children(store.directory).length === 1, 'I/O failure attempted recovery');
+            assert(children(store.directory).filter(child => !child.name.endsWith('.lock')).length === 1, 'I/O failure attempted recovery');
         });
         test(`${label}: backup I/O failure does not overwrite the primary`, () => {
             const store = fixture(label, Store);
@@ -111,14 +111,14 @@ try {
             write(store.path, newer);
             throws(() => store.save(cached));
             assert(read(store.path) === newer, 'save overwrote the newer configuration');
-            assert(children(store.directory).length === 1, 'rejected save changed other files');
+            assert(children(store.directory).filter(child => !child.name.endsWith('.lock')).length === 1, 'rejected save changed other files');
         });
         test(`${label}: save rejects primary I/O errors before creating its temporary output`, () => {
             const store = fixture(label, Store);
             GLib.mkdir_with_parents(store.path, 0o700);
             throws(() => store.save(defaults()));
             assert(GLib.file_test(store.path, GLib.FileTest.IS_DIR), 'unreadable primary was replaced');
-            assert(children(store.directory).length === 1, 'failed primary read created output files');
+            assert(children(store.directory).filter(child => !child.name.endsWith('.lock')).length === 1, 'failed primary read created output files');
         });
         test(`${label}: failed backup write aborts save without replacing the valid primary`, () => {
             const store = fixture(label, Store);
@@ -171,6 +171,45 @@ try {
         assert(loaded.source === 'backup' && loaded.config.pages.length === 2, 'broken page was silently dropped');
         const recovery = children(store.directory).find(child => child.name.startsWith('config.json.recovery-'));
         assert(recovery && read(recovery.file.get_path()) === broken, 'broken page source was not preserved');
+    });
+    test('panel: update is reentrant, rolls back failed mutations and releases its lock', () => {
+        const store = fixture('transaction', PanelStore);
+        store.load();
+        const original = read(store.path);
+        throws(() => store.update(config => { config.pages[0].name = 'Bad'; throw new Error('abort'); }));
+        assert(read(store.path) === original, 'failed mutation was written');
+        const result = store.update(config => {
+            assert(store.load().config.schemaVersion === 2, 'nested read failed');
+            config.pages[0].name = 'Committed';
+        });
+        assert(result.changed && store.load().config.pages[0].name === 'Committed', 'next transaction did not acquire lock');
+        const beforeNoop = read(store.path);
+        assert(!store.update(() => false).changed && read(store.path) === beforeNoop, 'no-op was written');
+    });
+    test('panel: Python and GJS share a nonblocking kernel lock and release it on EOF', () => {
+        const store = fixture('cross-runtime-lock', PanelStore);
+        store.load();
+        const process = Gio.Subprocess.new(['python3', '-c',
+            'import fcntl,sys; f=open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB); print("locked",flush=True); sys.stdin.read()',
+            store.path + '.lock'], Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE);
+        const stream = new Gio.DataInputStream({base_stream: process.get_stdout_pipe()});
+        assert(stream.read_line_utf8(null)[0] === 'locked', 'Python failed to acquire lock');
+        const before = read(store.path);
+        const start = GLib.get_monotonic_time();
+        throws(() => store.update(config => { config.pages[0].name = 'Blocked'; }));
+        assert(GLib.get_monotonic_time() - start < 1000000, 'GJS waited on the busy lock');
+        assert(read(store.path) === before, 'contending writer changed the file');
+        process.get_stdin_pipe().close(null);
+        process.wait(null);
+        store.update(config => {
+            const probe = Gio.Subprocess.new(['python3', '-c',
+                'import fcntl,sys; f=open(sys.argv[1], "a");\ntry: fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError: sys.exit(75)',
+                store.path + '.lock'], Gio.SubprocessFlags.NONE);
+            probe.wait(null);
+            assert(probe.get_exit_status() === 75, 'Python entered a GJS transaction');
+            config.pages[0].name = 'Unlocked';
+        });
+        assert(store.load().config.pages[0].name === 'Unlocked', 'lock was not released on EOF');
     });
     test('native GLib parsing and desktop field expansion preserve fixed arguments', () => {
         throws(() => GLib.shell_parse_argv(''));

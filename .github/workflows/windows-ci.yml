@@ -106,8 +106,22 @@ jobs:
         run: |
           nuget install Tools.InnoSetup -Version 6.4.3 `
             -OutputDirectory build\tools -ConfigFile NuGet.Config -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup restore failed.' }
+          # Match build-windows.ps1's x64 prerequisite and installer parameters.
+          $runtimeDirectory = Join-Path $PWD 'build\tools\webview2'
+          New-Item -ItemType Directory -Force -Path $runtimeDirectory | Out-Null
+          $runtime = Join-Path $runtimeDirectory 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
+          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124701' -OutFile $runtime
+          $signature = Get-AuthenticodeSignature -LiteralPath $runtime
+          if ((Get-Item $runtime).Length -lt 50MB -or $signature.Status -ne 'Valid' -or
+              $null -eq $signature.SignerCertificate -or
+              $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(?:,|$)') {
+            throw 'The full offline WebView2 prerequisite must have a valid Microsoft signature.'
+          }
           & '.\build\tools\Tools.InnoSetup.6.4.3\tools\ISCC.exe' `
+            '/DTargetArchitecture=x64' "/DWebView2X64Installer=$runtime" `
             '.\packaging\windows\CrossGestures.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Offline Windows installer build failed.' }
           $installer = Get-ChildItem build\windows\CrossGestures-*-Windows-Setup.exe |
             Select-Object -First 1
           ./tools/Test-WindowsBuild.ps1 -InstallerPath $installer.FullName

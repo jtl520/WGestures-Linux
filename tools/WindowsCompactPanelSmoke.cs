@@ -164,7 +164,9 @@ internal static class WindowsCompactPanelSmoke
                     Snapshot("windows-hover");
                     typeof(Control).GetMethod("OnMouseLeave", Private).Invoke(first, new object[] { EventArgs.Empty });
                     Call("TileMouseUp", Field<Button[]>("_tiles")[7], new MouseEventArgs(MouseButtons.Left,1,5,5,0)); Pump();
-                    Check(panel.ActiveItemMenu != null && panel.ActiveItemMenu.Items.Count == 4, "Left click add menu");
+                    var createActions = new[] { "启动软件", "打开文件", "打开文件夹", "打开网址", "运行命令" };
+                    Check(panel.ActiveItemMenu != null && panel.ActiveItemMenu.Items.OfType<ToolStripMenuItem>()
+                        .Select(item => item.Text).SequenceEqual(createActions), "Left click add menu actions");
                     panel.ActiveItemMenu.Close(); Pump();
                     Show(Config(7), center); panel.ClosePanel(); Pump();
                     var beforeGdi = GetGuiResources(Process.GetCurrentProcess().Handle, 0);

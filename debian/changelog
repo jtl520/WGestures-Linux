@@ -3,7 +3,7 @@ wgestures (2.2.4) noble; urgency=medium
   * Align the settings and gesture editors with the Windows interface.
   * Add full Linux backups for settings, gestures and quick-panel pages.
   * Support toggling the panel with Ctrl and showing or hiding gesture trails.
-  * Resume the input backend when re-enabling a previously disabled installation.
+  * Resume the input backend when a disabled installation is re-enabled.
 
  -- CrossGestures Contributors <Ying@YingDev.com>  Fri, 04 Dec 2026 16:38:00 +0800
 

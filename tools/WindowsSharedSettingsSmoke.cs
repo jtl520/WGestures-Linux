@@ -217,9 +217,9 @@ internal static class WindowsSharedSettingsSmoke
     {
         var panel = Path.Combine(data, "panel-v1.json");
         var slots = new JArray(Enumerable.Range(0, 16).Select(i => (JToken)JValue.CreateNull()));
-        slots[6] = new JObject { ["id"] = "saved-site", ["type"] = "url", ["target"] = "https://example.com", ["label"] = "Saved site" };
-        var saved = new JObject { ["schemaVersion"] = 2, ["activePageId"] = "saved",
-            ["pages"] = new JArray(new JObject { ["id"] = "saved", ["name"] = "Saved page", ["slots"] = slots }) };
+        slots[6] = new JObject { { "id", "saved-site" }, { "type", "url" }, { "target", "https://example.com" }, { "label", "Saved site" } };
+        var saved = new JObject { { "schemaVersion", 2 }, { "activePageId", "saved" },
+            { "pages", new JArray(new JObject { { "id", "saved" }, { "name", "Saved page" }, { "slots", slots } }) } };
         File.WriteAllText(panel, saved.ToString());
         var full = Path.Combine(output, "settings.wgb");
         Call("ExportFull", full);
@@ -230,16 +230,16 @@ internal static class WindowsSharedSettingsSmoke
         var beforeConfig = File.ReadAllBytes(configPath);
         var beforeGestures = File.ReadAllBytes(gesturesPath);
         bool rejected = false;
-        try { Change("fullImportApply", new JObject { ["token"] = token }); } catch (NotSupportedException) { rejected = true; }
+        try { Change("fullImportApply", new JObject { { "token", token } }); } catch (NotSupportedException) { rejected = true; }
         Check(rejected && File.ReadAllText(panel) == future && beforeConfig.SequenceEqual(File.ReadAllBytes(configPath))
                 && beforeGestures.SequenceEqual(File.ReadAllBytes(gesturesPath)), "Failed panel restore modified other settings");
         File.Delete(panel);
-        Change("fullImportApply", new JObject { ["token"] = token });
+        Change("fullImportApply", new JObject { { "token", token } });
         var restored = JObject.Parse(File.ReadAllText(panel));
         Check((string)restored["activePageId"] == "saved" && (string)restored["pages"][0]["slots"][6]["id"] == "saved-site",
             "Full backup failed to restore the active page and slot");
         bool consumed = false;
-        try { Change("fullImportApply", new JObject { ["token"] = token }); } catch (ArgumentException) { consumed = true; }
+        try { Change("fullImportApply", new JObject { { "token", token } }); } catch (ArgumentException) { consumed = true; }
         Check(consumed, "Complete-backup preview token was reusable");
 
         // Produce a historical two-member archive through the original archive API.
@@ -258,7 +258,7 @@ internal static class WindowsSharedSettingsSmoke
             var primary = present ? File.ReadAllBytes(panel) : null;
             var backup = File.ReadAllBytes(panel + ".bak");
             var oldPreview = (JObject)Call("PrepareFullImport", legacy);
-            Change("fullImportApply", new JObject { ["token"] = oldPreview["token"] });
+            Change("fullImportApply", new JObject { { "token", oldPreview["token"] } });
             Check(File.Exists(panel) == present && (!present || primary.SequenceEqual(File.ReadAllBytes(panel))) &&
                   backup.SequenceEqual(File.ReadAllBytes(panel + ".bak")), "Legacy restore altered the existing panel files");
         }

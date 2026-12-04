@@ -1,5 +1,7 @@
 # CrossGestures — Linux 与 Windows
 
+2.2.5 修复了 Windows 和 Linux 的自启动开关在写入失败后状态不一致的问题。Windows 修复了使用 Win+R 后单击 Ctrl 不弹面板、中键快速拖动后面板未收起的问题。Linux X11 修复了 Ctrl 恰好按住 400 毫秒或时间戳回绕时无法触发面板的问题。
+
 2.2.4 统一了 Windows 和 Linux 设置页的常规选项、手势动作、应用匹配和备份入口。两端均可完整备份和恢复手势、常规设置及快捷面板。
 
 2.2.3 为中键快捷面板内置霜白、石墨、墨蓝、奶油、青瓷、暮紫 6 款皮肤。
@@ -117,7 +119,7 @@ GNOME 要求 `shell-version` 列表才能加载扩展。启动时仅为本扩展
 下载并运行：
 
 ```text
-CrossGestures-2.2.4.0-x64-Windows-Setup.exe
+CrossGestures-2.2.5.0-x64-Windows-Setup.exe
 ```
 
 安装器会请求一次管理员权限并安装到 Program Files，以保证手势覆盖 Codex、管理员
@@ -131,7 +133,7 @@ Windows 11 可能把托盘图标放入隐藏区域；也可以从开始菜单打
 ### Windows
 
 先从托盘菜单退出 CrossGestures，然后在“设置 → 应用 → 已安装的应用”中搜索
-完整名称 `CrossGestures version 2.2.4.0` 并卸载。如果 Windows 应用列表尚未刷新，
+完整名称 `CrossGestures version 2.2.5.0` 并卸载。如果 Windows 应用列表尚未刷新，
 可直接运行 Program Files 安装目录中的卸载器：
 
 ```powershell
@@ -173,12 +175,12 @@ GNOME 的版本仅用于扩展加载器元数据，不用于判断输入后端�
 ### 2. 下载并安装
 
 从 [GitHub Releases](https://github.com/jtl520/WGestures-Linux/releases/latest)
-下载 `wgestures_2.2.4_all.deb`，保存到“下载”目录，然后运行：
+下载 `wgestures_2.2.5_all.deb`，保存到“下载”目录，然后运行：
 
 ```sh
 cd ~/Downloads
 sudo apt update
-sudo apt install ./wgestures_2.2.4_all.deb
+sudo apt install ./wgestures_2.2.5_all.deb
 ```
 
 必须使用 `apt install ./文件名.deb`，文件名前的 `./` 不能省略。APT 会自动安装
@@ -235,7 +237,7 @@ wgestures --settings
 从仓库的 **Releases** 页面下载：
 
 ```text
-wgestures_2.2.4_all.deb
+wgestures_2.2.5_all.deb
 ```
 
 联网安装时依赖会由 APT 自动解决：
@@ -243,7 +245,7 @@ wgestures_2.2.4_all.deb
 ```sh
 cd ~/Downloads
 sudo apt update
-sudo apt install ./wgestures_2.2.4_all.deb
+sudo apt install ./wgestures_2.2.5_all.deb
 wgestures --diagnose
 ```
 

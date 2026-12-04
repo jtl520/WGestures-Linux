@@ -4,6 +4,7 @@ Raw events leave the application's normal key/button stream untouched. Only
 held key identities and a tap timestamp are kept; no typed text is recorded.
 """
 import struct
+import time
 
 from Xlib import X, XK, Xatom
 from Xlib.ext import ge, xinput
@@ -32,7 +33,12 @@ class X11CtrlObserver(object):
             opcode=self.opcode, major_version=2, minor_version=1)
         if (version.major_version, version.minor_version) < (2, 1):
             raise RuntimeError("Ctrl 面板入口需要 XInput 2.1 或更高版本")
-        self.tracker = CtrlTapTracker(self._ctrl_codes())
+        # XI2 timestamps are unsigned 32-bit milliseconds. Keep subtraction
+        # integral: float seconds can reject an exact 400 ms tap, and plain
+        # subtraction rejects valid taps across the server's timestamp wrap.
+        self.tracker = CtrlTapTracker(self._ctrl_codes(),
+            clock=lambda: int(time.monotonic() * 1000), max_duration=400,
+            timestamp_modulus=1 << 32)
         self.ignored_sources = set()
         self.scroll_axes = {}
         self._sync_pending = 0
@@ -142,9 +148,9 @@ class X11CtrlObserver(object):
         if button:
             code += self._BUTTON_OFFSET
         if not pressed and (initial, code) in self.tracker.down:
-            self.tracker.key(initial, code, 0, now=timestamp / 1000.0)
+            self.tracker.key(initial, code, 0, now=timestamp)
         value = 2 if pressed and flags & xinput.KeyRepeat else int(pressed)
-        triggered = self.tracker.key(source, code, value, now=timestamp / 1000.0)
+        triggered = self.tracker.key(source, code, value, now=timestamp)
         # Remember injected held keys too, so a real Ctrl cannot count as
         # "alone" while one is down. They never start/finish an eligible tap.
         if synthetic or not self.allowed():

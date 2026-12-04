@@ -223,10 +223,8 @@ namespace WGestures.App.Gui.Windows
             {
                 case "paused": if (Boolean(value)) c.GestureParser.Pause(); else c.GestureParser.Resume(); break;
                 case "autostart-enabled":
-                    var enabled = Boolean(value);
-                    if (enabled) AutoStarter.Register(Constants.AutoStartIdentifier, System.Windows.Forms.Application.ExecutablePath);
-                    else AutoStarter.Unregister(Constants.AutoStartIdentifier);
-                    c.Config.Set(ConfigKeys.AutoStart, enabled); break;
+                    c.AutoStart = Boolean(value);
+                    return;
                 case "minimize-to-tray": c.Config.Set("MinimizeToTray", Boolean(value)); break;
                 case "trigger-buttons":
                     var values = value as JArray;

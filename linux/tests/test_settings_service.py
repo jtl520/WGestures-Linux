@@ -293,5 +293,76 @@ class SettingsServiceTests(unittest.TestCase):
         self.assertEqual(["up", "right"], self.service.recognize([[0, 100], [0, 70], [0, 40], [40, 40]])["directions"])
         with self.assertRaises(ValueError): self.service.recognize([[0, 0], [float("inf"), 1]])
 
+    def test_rejected_autostart_setting_leaves_desktop_file_unchanged(self):
+        from wgestures.autostart import set_session_autostart
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.temp.name,
+                                         "XDG_SESSION_TYPE": "x11"}):
+            for initial in (True, False):
+                for failure in (None, OSError("settings locked")):
+                    with self.subTest(initial=initial, failure=failure):
+                        self.settings.set("autostart-enabled", initial)
+                        path = Path(set_session_autostart(initial))
+                        before = path.read_bytes()
+                        with mock.patch.object(self.settings, "set", side_effect=failure), \
+                                self.assertRaises((ValueError, OSError)):
+                            self.change("setting", key="autostart-enabled", value=not initial)
+                        self.assertEqual(path.read_bytes(), before)
+                        self.assertIs(self.settings.get("autostart-enabled"), initial)
+
+    def test_autostart_file_failure_rolls_back_setting(self):
+        from wgestures.autostart import set_session_autostart
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.temp.name,
+                                         "XDG_SESSION_TYPE": "x11"}):
+            # Create the gesture store before failing the desktop-file rename.
+            self.service.snapshot()
+            for initial in (True, False):
+                self.settings.set("autostart-enabled", initial)
+                path = Path(set_session_autostart(initial))
+                before = path.read_bytes()
+                with mock.patch.object(self.settings, "set", wraps=self.settings.set) as write, \
+                        mock.patch("wgestures.autostart.os.replace", side_effect=OSError("read only")), \
+                        self.assertRaisesRegex(OSError, "read only"):
+                    self.change("setting", key="autostart-enabled", value=not initial)
+                self.assertEqual(write.call_args_list, [mock.call("autostart-enabled", not initial),
+                                                       mock.call("autostart-enabled", initial)])
+                self.assertIs(self.settings.get("autostart-enabled"), initial)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(list(path.parent.glob("*.tmp")), [])
+
+    def test_autostart_success_preserves_custom_entry(self):
+        from wgestures.autostart import autostart_path, session_autostart_enabled
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.temp.name,
+                                         "XDG_SESSION_TYPE": "x11"}):
+            path = Path(autostart_path())
+            path.parent.mkdir(parents=True)
+            path.write_text("[Desktop Entry]\nType=Application\nExec=/custom/wgestures --daemon\n")
+            for enabled in (False, True) * 150:
+                self.change("setting", key="autostart-enabled", value=enabled)
+                self.assertIs(self.settings.get("autostart-enabled"), enabled)
+                self.assertIs(session_autostart_enabled(), enabled)
+                self.assertIn("Exec=/custom/wgestures --daemon\n", path.read_text())
+
+    def test_rejected_autostart_setting_does_not_create_override(self):
+        from wgestures.autostart import autostart_path
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.temp.name,
+                                         "XDG_SESSION_TYPE": "x11"}), \
+                mock.patch.object(self.settings, "set", return_value=False):
+            with self.assertRaisesRegex(ValueError, "设置未能写入"):
+                self.change("setting", key="autostart-enabled", value=False)
+            self.assertFalse(Path(autostart_path()).exists())
+
+    def test_autostart_failed_rollback_is_reported(self):
+        set_value = self.settings.set
+        def reject_rollback(key, value):
+            if value is False:
+                set_value(key, value)
+        with mock.patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11"}), \
+                mock.patch.object(self.settings, "set", side_effect=reject_rollback), \
+                mock.patch("wgestures.settings_service.set_session_autostart",
+                           side_effect=OSError("read only")):
+            with self.assertRaisesRegex(ValueError, "未能回滚") as failure:
+                self.change("setting", key="autostart-enabled", value=False)
+            self.assertIsInstance(failure.exception.__context__, OSError)
+
 
 if __name__ == "__main__": unittest.main()

@@ -26,6 +26,7 @@ internal static class WindowsCtrlPanelSmoke
     const BindingFlags Members = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
     static int checks, requests;
     static uint time = 1000;
+    static readonly HashSet<Keys> fixtureHeld = new HashSet<Keys>();
     static Form panel;
     static Win32MousePathTracker2 tracker;
     static string output;
@@ -88,13 +89,26 @@ internal static class WindowsCtrlPanelSmoke
             var type = typeof(Win32MousePathTracker2).Assembly.GetType("WGestures.Core.Impl.Windows.MouseKeyboardHook").GetNestedType("KeyboardHookEventArgs");
             var data = new Native.KBDLLHOOKSTRUCT { vkCode = (uint)key, time = time, flags = flags, dwExtraInfo = new UIntPtr(tagged ? 19900620U : 0U) };
             var ev = Activator.CreateInstance(type, down ? KeyboardEventType.KeyDown : KeyboardEventType.KeyUp, key, IntPtr.Zero, data);
-            Call(tracker, "KeyboardHookProc", ev);
+            // WH_KEYBOARD_LL runs before the current transition updates asynchronous
+            // key state. Keep the fixture's hardware snapshot independent of what
+            // the tracker has observed (a release callback can be missed).
+            var reader = tracker.GetType().GetField("CtrlAsyncKeyState", Members);
+            var previous = reader == null ? null : reader.GetValue(tracker);
+            try {
+                if (reader != null)
+                    reader.SetValue(tracker, new Func<Keys, short>(k =>
+                        fixtureHeld.Contains(k) ? short.MinValue : (short)0));
+                Call(tracker, "KeyboardHookProc", ev);
+            } finally {
+                if (reader != null) reader.SetValue(tracker, previous);
+            }
+            if (down) fixtureHeld.Add(key); else fixtureHeld.Remove(key);
             Check(!(bool)Field(ev, "Handled"), "Ctrl observation swallowed " + key + (down ? " down" : " up"));
         });
         if (pump) Pump();
     }
     static void Tap(Keys key = Keys.LControlKey) { Key(key, true); Key(key, false); }
-    static void Mouse(MouseMsg message)
+    static void Mouse(MouseMsg message, int x = 500, int y = 400, bool consumed = false)
     {
         Worker(() => {
             var type = typeof(Win32MousePathTracker2).Assembly.GetType("WGestures.Core.Impl.Windows.MouseKeyboardHook").GetNestedType("MouseHookEventArgs");
@@ -102,14 +116,80 @@ internal static class WindowsCtrlPanelSmoke
             var memory = Marshal.AllocHGlobal(Marshal.SizeOf(data));
             try {
                 Marshal.StructureToPtr(data, memory, false);
-                var ev = Activator.CreateInstance(type, message, 500, 400, IntPtr.Zero, memory);
+                var ev = Activator.CreateInstance(type, message, x, y, IntPtr.Zero, memory);
                 Call(tracker, "MouseHookProc", ev);
-                Check(!(bool)type.GetProperty("Handled").GetValue(ev), "Ctrl observation swallowed mouse input");
+                Check((bool)type.GetProperty("Handled").GetValue(ev) == consumed,
+                    "Unexpected handling of " + message);
             } finally { Marshal.FreeHGlobal(memory); }
         });
         Pump();
     }
     static void Closed() { Call(panel, "ClosePanel"); Pump(); Check(!panel.Visible, "Panel failed to close"); }
+    static void InputBoundaryCases()
+    {
+        int before = requests;
+        Closed();
+        Key(Keys.A, true);
+        fixtureHeld.Remove(Keys.A); // Windows released A without delivering its callback.
+        Tap(Keys.LControlKey);
+        Check(requests == ++before && panel.Visible, "Lost key-up blocked the next left Ctrl tap");
+        Key(Keys.RControlKey, true);
+        fixtureHeld.Remove(Keys.RControlKey); // The same Ctrl can also have a stale down.
+        Tap(Keys.RControlKey);
+        Check(requests == ++before && !panel.Visible, "Lost right Ctrl up blocked the next right Ctrl tap");
+        foreach (var held in new[] { Keys.LShiftKey, Keys.LButton, Keys.LControlKey }) {
+            // Already held before observing input, including Ctrl's first repeat.
+            fixtureHeld.Add(held);
+            Tap(Keys.LControlKey);
+            fixtureHeld.Remove(held);
+            Check(requests == before && !panel.Visible, "Ctrl toggled with held input: " + held);
+        }
+        Key(Keys.RControlKey, true, flags:0x10);
+        Key(Keys.RControlKey, false, flags:0x10);
+        Check(requests == before && !panel.Visible, "Injected Ctrl recovered as a hardware tap");
+        uint previousTime = time;
+        try {
+            foreach (var start in new uint[] { 1234567, 0xffffffd0 }) {
+                foreach (uint duration in new uint[] { 100, 400, 401 }) {
+                    time = start;
+                    Key(Keys.LControlKey, true, 0);
+                    Key(Keys.LControlKey, false, duration);
+                    if (duration <= 400) before++;
+                    Check(requests == before, "Wrong Ctrl result at " + start + " + " + duration);
+                }
+            }
+        } finally { time = previousTime; }
+        Closed();
+
+        int toggles = 0;
+        Action<Point> count = point => toggles++;
+        tracker.MiddlePanelRequested += count;
+        tracker.MiddlePanelEnabled = true;
+        try {
+            // One toggle on press. A drag must undo it exactly once, including
+            // when the release is the first delivered position beyond DragSize.
+            int dx = Math.Max(80, SystemInformation.DragSize.Width);
+            int dy = Math.Max(30, SystemInformation.DragSize.Height);
+            Mouse(MouseMsg.WM_MBUTTONDOWN, consumed:true);
+            Mouse(MouseMsg.WM_MBUTTONUP, consumed:true);
+            Check(toggles == 1, "Stationary middle click did not toggle exactly once");
+            Mouse(MouseMsg.WM_MBUTTONDOWN, consumed:true);
+            Mouse(MouseMsg.WM_MOUSEMOVE, 500 + dx, 400 + dy);
+            Mouse(MouseMsg.WM_MOUSEMOVE, 500, 400);
+            Mouse(MouseMsg.WM_MBUTTONUP, consumed:true);
+            Check(toggles == 3, "Middle drag returning to start did not undo exactly once");
+            Mouse(MouseMsg.WM_MBUTTONDOWN, consumed:true);
+            Mouse(MouseMsg.WM_MOUSEMOVE, 500 + dx, 400 + dy);
+            Mouse(MouseMsg.WM_MBUTTONUP, 500 + dx, 400 + dy, true);
+            Check(toggles == 5, "Middle drag reverted twice");
+            Mouse(MouseMsg.WM_MBUTTONDOWN, consumed:true);
+            Mouse(MouseMsg.WM_MBUTTONUP, 500 + dx, 400 + dy, true);
+            Check(toggles == 7, "Distant middle release without an intervening move left the press toggle active");
+        } finally {
+            tracker.MiddlePanelRequested -= count;
+            tracker.MiddlePanelEnabled = false;
+        }
+    }
     static void RecognitionCases()
     {
         Closed(); requests = 0;
@@ -433,7 +513,8 @@ internal static class WindowsCtrlPanelSmoke
     [STAThread] static int Main(string[] args)
     {
         bool manual=args.Length==3 && args[2]=="--manual";
-        if(args.Length!=2 && !manual)return 2;
+        bool boundaryOnly=args.Length==3 && args[2]=="--input-boundaries";
+        if(args.Length!=2 && !manual && !boundaryOnly)return 2;
         output=Path.GetFullPath(args[1]);Directory.CreateDirectory(output);
         Environment.SetEnvironmentVariable("CROSSGESTURES_USER_DATA_DIRECTORY",Path.Combine(output,"profile"));
         Environment.SetEnvironmentVariable("CROSSGESTURES_SKIP_AUTOSTART","1");
@@ -450,11 +531,12 @@ internal static class WindowsCtrlPanelSmoke
                 program.GetMethod("ConnectCtrlPanel",BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,new object[]{tracker,panel,context});
                 tracker.CtrlPanelRequested+=point=>requests++;
                 if(manual)ManualCases(context);
-                else { RecognitionCases(); BoundaryCases(); NativePassThroughCases(); StopBoundaryCase(); }
+                else if(boundaryOnly) InputBoundaryCases();
+                else { InputBoundaryCases(); RecognitionCases(); BoundaryCases(); NativePassThroughCases(); StopBoundaryCase(); }
                 Call(panel,"ClosePanel");Pump();
             }
-            File.WriteAllText(Path.Combine(output,"result.json"),JsonConvert.SerializeObject(new {passed=true,checks,nativePanel=true,mode=manual?"manual-hardware":"automated",nativeHardwareCtrl=manual,states=manualStates,
-                physicalRecognition=manual?"Real non-injected Ctrl hardware events":"worker-thread low-level hook fixtures (unhandled)",nativeInjectedPassThrough=!manual,
+            File.WriteAllText(Path.Combine(output,"result.json"),JsonConvert.SerializeObject(new {passed=true,checks,nativePanel=true,mode=manual?"manual-hardware":boundaryOnly?"input-boundaries":"automated",nativeHardwareCtrl=manual,states=manualStates,
+                physicalRecognition=manual?"Real non-injected Ctrl hardware events":"worker-thread low-level hook fixtures (unhandled)",nativeInjectedPassThrough=!manual && !boundaryOnly,
                 note=manual?"No input was injected during the four hardware Ctrl taps.":"Injected Ctrl is deliberately rejected; automatic positive recognition uses physical-event fixtures."},Formatting.Indented));
             Console.WriteLine("Ctrl panel checks passed: "+checks);return 0;
         } catch(Exception e) {

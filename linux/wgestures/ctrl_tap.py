@@ -8,10 +8,14 @@ import time
 
 
 class CtrlTapTracker(object):
-    def __init__(self, ctrl_keys, clock=time.monotonic, max_duration=0.4):
+    def __init__(self, ctrl_keys, clock=time.monotonic, max_duration=0.4,
+                 timestamp_modulus=None):
+        # clock/now, max_duration and the optional wrapping counter modulus
+        # must use the same units. Non-wrapping callers retain seconds.
         self.ctrl_keys = frozenset(ctrl_keys)
         self.clock = clock
         self.max_duration = max_duration
+        self.timestamp_modulus = timestamp_modulus
         self._down = set()
         self._candidate = None
 
@@ -57,6 +61,8 @@ class CtrlTapTracker(object):
             self._down.discard(identity)
             if candidate and candidate[0] == identity and was_down and not self._down:
                 duration = now - candidate[1]
+                if self.timestamp_modulus is not None:
+                    duration %= self.timestamp_modulus
                 return 0 <= duration <= self.max_duration
         else:
             self.cancel()

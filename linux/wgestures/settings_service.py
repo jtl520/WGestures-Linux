@@ -127,11 +127,18 @@ class SettingsService(object):
         return value
 
     def _write_setting(self, key, value):
-        if key == "autostart-enabled":
-            set_session_autostart(value)
+        previous = self.settings.get(key)
         self.settings.set(key, value)
         if self.settings.get(key) != value:
             raise ValueError("设置未能写入，请检查 GSettings 权限。")
+        if key == "autostart-enabled":
+            try:
+                set_session_autostart(value)
+            except Exception:
+                self.settings.set(key, previous)
+                if self.settings.get(key) != previous:
+                    raise ValueError("启动文件写入失败，且自启动设置未能回滚，请检查权限。")
+                raise
 
     def _set(self, key, value):
         value = self._validate_setting(key, value)

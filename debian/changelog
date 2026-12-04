@@ -1,3 +1,10 @@
+wgestures (2.2.5) noble; urgency=medium
+
+  * Recognize X11 Ctrl taps at 400 ms and across timestamp wraparound.
+  * Keep the autostart desktop entry and settings consistent on write failure.
+
+ -- CrossGestures Contributors <Ying@YingDev.com>  Fri, 04 Dec 2026 17:20:15 +0800
+
 wgestures (2.2.4) noble; urgency=medium
 
   * Align the settings and gesture editors with the Windows interface.

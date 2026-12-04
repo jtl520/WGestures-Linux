@@ -21,7 +21,7 @@ Windows 版本不要求 WSL。安装包内置 WebView2 离线运行库，缺少�
 从 GitHub Releases 下载：
 
 ```text
-CrossGestures-2.2.4.0-x64-Windows-Setup.exe
+CrossGestures-2.2.5.0-x64-Windows-Setup.exe
 ```
 
 通用安装包包含 x86 和 x64 WebView2 运行库，并按当前系统选择。文件名含 `-x64-`
@@ -54,7 +54,7 @@ Windows 公开构建没有原作者的 UIAccess 私钥证书，因此使用管�
 ## 卸载
 
 在“设置 → 应用 → 已安装的应用”中搜索完整名称
-`CrossGestures version 2.2.4.0`。如果应用列表没有及时刷新，可直接运行：
+`CrossGestures version 2.2.5.0`。如果应用列表没有及时刷新，可直接运行：
 
 ```powershell
 Stop-Process -Name CrossGestures -Force -ErrorAction SilentlyContinue
@@ -166,7 +166,7 @@ Desktop ID、Windows 文件路径和修饰/滚轮手势会在兼容性报告中�
 产物位于：
 
 ```text
-build\windows\CrossGestures-2.2.4.0-x64-Windows-Setup.exe
+build\windows\CrossGestures-2.2.5.0-x64-Windows-Setup.exe
 ```
 
 原 `WGInstall` WixSharp/MSI 工程仍作为历史参考保留，但默认解决方案构建不再执行

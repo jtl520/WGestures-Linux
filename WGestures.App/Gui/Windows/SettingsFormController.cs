@@ -133,23 +133,36 @@ namespace WGestures.App.Gui.Windows
             }
             set
             {
-                if (value == AutoStart) return;
+                bool previous = AutoStart;
+                // Save before touching the login task. PlistConfig.Save atomically
+                // replaces the old file, so a failed save only needs a memory reset.
+                _config.Set(ConfigKeys.AutoStart, value);
+                try
+                {
+                    _config.Save();
+                }
+                catch
+                {
+                    _config.Set(ConfigKeys.AutoStart, previous);
+                    throw;
+                }
 
                 try
                 {
                     if (value) AutoStarter.Register(Constants.AutoStartIdentifier, Application.ExecutablePath);
                     else AutoStarter.Unregister(Constants.AutoStartIdentifier);
-
-                    _config.Set(ConfigKeys.AutoStart, value);
                 }
-                catch (Exception)
+                catch (Exception startupError)
                 {
-#if DEBUG
+                    _config.Set(ConfigKeys.AutoStart, previous);
+                    try { _config.Save(); }
+                    catch (Exception rollbackError)
+                    {
+                        throw new AggregateException("登录启动项更新失败，原自启动设置也未能恢复。",
+                            startupError, rollbackError);
+                    }
                     throw;
-#endif
                 }
-
-
                 OnPropertyChanged("AutoStart");
             }
         }

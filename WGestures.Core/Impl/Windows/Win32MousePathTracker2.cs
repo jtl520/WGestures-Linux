@@ -74,6 +74,7 @@ namespace WGestures.Core.Impl.Windows
 
         private volatile bool _ctrlPanelEnabled = true;
         private readonly CtrlTapState _ctrlTap = new CtrlTapState();
+        internal Func<Keys, short> CtrlAsyncKeyState = Native.GetAsyncKeyState;
         private int _ctrlPanelGeneration;
         private volatile bool _ctrlStopping, _ctrlSessionLocked, _ctrlSessionDisconnected, _ctrlSuspended;
         public int CtrlPanelGeneration { get { return Volatile.Read(ref _ctrlPanelGeneration); } }
@@ -604,28 +605,26 @@ namespace WGestures.Core.Impl.Windows
                     if (pressHandler != null) pressHandler(_middlePanelStart);
                     return;
                 }
-                if (m == MouseMsg.WM_MOUSEMOVE)
+                // The release also carries the final cursor position. Check it
+                // even when no separate move beyond DragSize reached the hook.
+                if (!_middlePanelCandidateCanceled)
                 {
                     var drag = SystemInformation.DragSize;
-                    var becameDrag =
-                        Math.Abs(_curPos.X - _middlePanelStart.X) > drag.Width / 2 ||
-                        Math.Abs(_curPos.Y - _middlePanelStart.Y) > drag.Height / 2;
-                    if (!_middlePanelCandidateCanceled && becameDrag)
+                    if (Math.Abs(_curPos.X - _middlePanelStart.X) > drag.Width / 2 ||
+                        Math.Abs(_curPos.Y - _middlePanelStart.Y) > drag.Height / 2)
                     {
-                        Trace.WriteLine("CrossGestures middle panel press became drag; reverting toggle");
+                        _middlePanelCandidateCanceled = true;
                         var cancelHandler = MiddlePanelRequested;
                         if (cancelHandler != null) cancelHandler(_middlePanelStart);
                     }
-                    if (becameDrag) _middlePanelCandidateCanceled = true;
-                    return;
                 }
                 if (m == MouseMsg.WM_MBUTTONUP)
                 {
                     _middlePanelCandidate = false;
                     _middlePanelCandidateCanceled = false;
                     e.Handled = true;
-                    return;
                 }
+                return;
             }
 
             if (PanelInteractionActive && (m == MouseMsg.WM_RBUTTONDOWN ||
@@ -841,14 +840,14 @@ namespace WGestures.Core.Impl.Windows
             }
         }
 
-        private static bool OtherKeyDown(Keys control)
+        private bool OtherKeyDown(Keys control)
         {
             // The hook runs before async state reflects the current transition.
             // Skip this Ctrl and its generic alias; include the other Ctrl and
             // mouse buttons so held input from before hook startup is respected.
             for (int key = 1; key < 256; key++)
                 if (key != (int)control && key != (int)Keys.ControlKey &&
-                    (Native.GetAsyncKeyState((Keys)key) & 0x8000) != 0)
+                    (CtrlAsyncKeyState((Keys)key) & 0x8000) != 0)
                     return true;
             return false;
         }
@@ -863,10 +862,14 @@ namespace WGestures.Core.Impl.Windows
             bool control = key == Keys.LControlKey || key == Keys.RControlKey;
             var canToggle = CtrlPanelToggleAllowed;
             bool allowed = CtrlPanelInputActive && !_captured && (canToggle == null || canToggle());
+            bool pressed = e.Type == KeyboardEventType.KeyDown;
             bool otherHeld = control && (OtherKeyDown(key) ||
-                (e.Type == KeyboardEventType.KeyDown && (Native.GetAsyncKeyState(key) & 0x8000) != 0));
-            if (_ctrlTap.Observe((int)key, e.Type == KeyboardEventType.KeyDown,
-                e.lParam.time, allowed, otherHeld))
+                (pressed && (CtrlAsyncKeyState(key) & 0x8000) != 0));
+            // The native state is still the state before this transition. A fresh
+            // Ctrl down with no keys held proves any remembered holds are stale
+            // (a release can be missed or filtered while another key is down).
+            if (control && pressed && allowed && !otherHeld) _ctrlTap.Reset();
+            if (_ctrlTap.Observe((int)key, pressed, e.lParam.time, allowed, otherHeld))
             {
                 var request = CtrlPanelRequested;
                 if (request != null) request(Cursor.Position);

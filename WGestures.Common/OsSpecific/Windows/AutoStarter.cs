@@ -26,7 +26,13 @@ namespace WGestures.Common.OsSpecific.Windows
 
         public static void Register(string identifier, string appPath)
         {
-            Unregister(identifier);
+            UpdateWithoutLegacyEntries(identifier, () => RegisterTask(identifier, appPath));
+        }
+
+        private static void RegisterTask(string identifier, string appPath)
+        {
+            // TaskCreateOrUpdate replaces an existing definition on success.
+            // Preserve the previous login task if preparing the replacement fails.
             dynamic service = null;
             dynamic rootFolder = null;
             dynamic task = null;
@@ -75,26 +81,23 @@ namespace WGestures.Common.OsSpecific.Windows
         }
         public static void Unregister(string identifier)
         {
-            System.IO.File.Delete(MakeShortcutPath(identifier));
+            UpdateWithoutLegacyEntries(identifier, () => DeleteTask(identifier));
+        }
 
-            //ensure removing registry item added in older versions
-            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(
-                @"Software\Microsoft\Windows\CurrentVersion\Run"))
-            {
-                if (key != null) key.DeleteValue(identifier, throwOnMissingValue: false);
-            }
-
+        private static void DeleteTask(string identifier)
+        {
             dynamic service = null;
             dynamic rootFolder = null;
             try
             {
                 var serviceType = Type.GetTypeFromProgID("Schedule.Service");
-                if (serviceType == null) return;
+                if (serviceType == null) throw new InvalidOperationException("Windows Task Scheduler is unavailable.");
                 service = Activator.CreateInstance(serviceType);
                 service.Connect();
                 rootFolder = service.GetFolder("\\");
                 try { rootFolder.DeleteTask(identifier, 0); }
-                catch (Exception) { }
+                // A missing task is already disabled. Surface access and service errors.
+                catch (Exception error) when (error.HResult == unchecked((int)0x80070002)) { }
             }
             finally
             {
@@ -102,6 +105,57 @@ namespace WGestures.Common.OsSpecific.Windows
                 ReleaseComObject(service);
             }
         }
+        // Older installations may use a Startup shortcut or an HKCU Run value.
+        // Restore removed entries if a later removal or scheduler operation fails.
+        private static void UpdateWithoutLegacyEntries(string identifier, Action updateTask)
+        {
+            string shortcut = MakeShortcutPath(identifier);
+            byte[] shortcutData = null;
+            try { shortcutData = File.ReadAllBytes(shortcut); }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+
+            const string runKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+            using (var run = Registry.CurrentUser.OpenSubKey(runKey, writable: true))
+            {
+                object command = run == null ? null : run.GetValue(identifier, null,
+                    RegistryValueOptions.DoNotExpandEnvironmentNames);
+                var kind = command == null ? RegistryValueKind.Unknown : run.GetValueKind(identifier);
+                bool removedShortcut = false, removedCommand = false;
+                try
+                {
+                    if (shortcutData != null)
+                    {
+                        File.Delete(shortcut);
+                        removedShortcut = true;
+                    }
+                    if (command != null)
+                    {
+                        run.DeleteValue(identifier);
+                        removedCommand = true;
+                    }
+                    updateTask();
+                }
+                catch (Exception updateError)
+                {
+                    var errors = new List<Exception> { updateError };
+                    if (removedCommand)
+                    {
+                        try { run.SetValue(identifier, command, kind); }
+                        catch (Exception error) { errors.Add(error); }
+                    }
+                    if (removedShortcut)
+                    {
+                        try { File.WriteAllBytes(shortcut, shortcutData); }
+                        catch (Exception error) { errors.Add(error); }
+                    }
+                    if (errors.Count > 1)
+                        throw new AggregateException("登录启动项更新失败，旧启动项也未能完全恢复。", errors);
+                    throw;
+                }
+            }
+        }
+
         public static bool IsRegistered(string identifier,string appPath)
         {
             dynamic service = null;

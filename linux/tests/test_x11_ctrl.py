@@ -10,7 +10,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
     from Xlib import X
     from Xlib.ext import ge, xinput
-    from wgestures.ctrl_tap import CtrlTapTracker
     from wgestures.x11_ctrl import X11CtrlObserver
 except ImportError:
     X11CtrlObserver = None
@@ -23,7 +22,6 @@ class X11CtrlTests(unittest.TestCase):
         self.enabled = True
         self.observer = X11CtrlObserver.__new__(X11CtrlObserver)
         self.observer.opcode = 131
-        self.observer.tracker = CtrlTapTracker({37, 105})
         self.observer.ignored_sources = {5}
         self.observer.scroll_axes = {6: {3}}
         self.observer.allowed = lambda: self.enabled
@@ -35,6 +33,20 @@ class X11CtrlTests(unittest.TestCase):
         self.observer.display = mock.Mock()
         self.observer.display.query_keymap.return_value = [0] * 32
         self.observer.display.xinput_query_device.return_value = SimpleNamespace(devices=[])
+        # Use the production constructor's clock configuration for wire events.
+        connection = self.observer.display
+        connection.query_extension.return_value = SimpleNamespace(present=True, major_opcode=131)
+        connection.screen.return_value.root.create_window.return_value = self.observer._sync_window
+        connection.intern_atom.return_value = 10
+        with mock.patch('wgestures.x11_ctrl.xinput.XIQueryVersion',
+                return_value=SimpleNamespace(major_version=2, minor_version=1)), \
+                mock.patch.object(X11CtrlObserver, '_ctrl_codes', return_value={37, 105}), \
+                mock.patch.object(X11CtrlObserver, '_refresh_devices'):
+            self.observer.__init__(connection, lambda: self.enabled,
+                                   lambda: self.events.append('toggle'))
+        self.observer.ignored_sources = {5}
+        self.observer.scroll_axes = {6: {3}}
+        self.marker()
 
     def marker(self):
         return self.observer.handle(SimpleNamespace(type=X.PropertyNotify,
@@ -109,9 +121,23 @@ class X11CtrlTests(unittest.TestCase):
         self.release()
         self.assertEqual(self.events, [])
 
-    def test_timestamp_wrap_rejects_stale_candidate(self):
-        self.raw(xinput.RawKeyPress, 37, 0xfffffff0)
-        self.raw(xinput.RawKeyRelease, 37, 25)
+    def test_timestamp_wrap_accepts_short_tap(self):
+        self.raw(xinput.RawKeyPress, 37, 0xffffffd0)
+        self.raw(xinput.RawKeyRelease, 37, 52)
+        self.assertEqual(self.events, ['toggle'])
+
+    def test_exact_400_ms_boundary_is_inclusive(self):
+        for start in (1100, 1234567, 0xffffffd0):
+            with self.subTest(start=start):
+                self.events.clear()
+                self.raw(xinput.RawKeyPress, 37, start)
+                self.raw(xinput.RawKeyRelease, 37, (start + 400) & 0xffffffff)
+                self.assertEqual(self.events, ['toggle'])
+
+    def test_long_and_backwards_timestamps_do_not_toggle(self):
+        for start, end in ((1100, 1501), (0xffffffd0, 353), (1100, 1099)):
+            self.raw(xinput.RawKeyPress, 37, start)
+            self.raw(xinput.RawKeyRelease, 37, end)
         self.assertEqual(self.events, [])
 
     def test_resynchronize_rejects_queued_complete_tap_before_marker(self):
